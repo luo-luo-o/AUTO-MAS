@@ -3,9 +3,11 @@
 import os
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 
@@ -255,24 +257,58 @@ def test_exit_wait_for_replay_is_bounded(monkeypatch):
     )
 
 
-def test_journal_delete_is_flushed(monkeypatch):
-    from contextlib import nullcontext
-
-    handle = object()
+@pytest.mark.parametrize("value", [None, [guard._SZ, "{}"]])
+def test_journal_refresh_has_query_and_set_access(monkeypatch, value):
+    hive, handle = object(), object()
     calls = []
+    open_key = Mock(return_value=nullcontext(handle))
+    create_key = Mock(return_value=nullcontext(handle))
     monkeypatch.setitem(
         sys.modules,
         "winreg",
         SimpleNamespace(
-            HKEY_CURRENT_USER=object(),
+            HKEY_CURRENT_USER=hive,
+            KEY_QUERY_VALUE=1,
             KEY_SET_VALUE=2,
-            OpenKey=lambda *_: nullcontext(handle),
+            CreateKeyEx=create_key,
+            OpenKey=open_key,
+            SetValueEx=lambda key, name, reserved, kind, data: calls.append(
+                ("set", key, name, reserved, kind, data)
+            ),
             DeleteValue=lambda key, name: calls.append(("delete", key, name)),
             FlushKey=lambda key: calls.append(("flush", key)),
         ),
     )
-    guard._write(guard._JOURNAL, "Recovery", None)
-    assert calls == [("delete", handle, "Recovery"), ("flush", handle)]
+    guard._write(guard._JOURNAL, "Recovery", value)
+    if value is None:
+        open_key.assert_called_once_with(hive, guard._JOURNAL, 0, 3)
+        assert calls == [("delete", handle, "Recovery"), ("flush", handle)]
+    else:
+        create_key.assert_called_once_with(hive, guard._JOURNAL, 0, 3)
+        assert calls == [
+            ("set", handle, "Recovery", 0, *value),
+            ("flush", handle),
+        ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="需要 Windows 临时 HKCU 子键")
+def test_journal_flush_round_trip_on_windows(monkeypatch):
+    import winreg
+
+    path = rf"Software\AUTO-MAS-StartupGuardTest-{uuid4().hex}"
+    monkeypatch.setattr(guard, "_JOURNAL", path)
+    flush = Mock(wraps=winreg.FlushKey)
+    monkeypatch.setattr(winreg, "FlushKey", flush)
+    rows = [[guard._POLICY, "DisableCurrentUserRun", None, [guard._DWORD, 1]]]
+    host = guard.StartupGuard(Mock())
+    try:
+        host._save(rows)
+        assert host._load() == rows
+        host._save([])
+        assert host._load() is None and flush.call_count == 2
+    finally:
+        with suppress(FileNotFoundError):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
 
 
 def test_grace_skip_does_not_start_retry_budget(sandbox, monkeypatch):
@@ -288,3 +324,108 @@ def test_grace_skip_does_not_start_retry_budget(sandbox, monkeypatch):
     assert host.deadline == clock[0] + 180 * 10**9
     host.restore()
     assert host.done.wait(1) and not store
+
+
+def test_skipped_write_does_not_undo_concurrent_change_to_temporary_value(
+    sandbox, monkeypatch
+):
+    store, writes, _, acquired = sandbox
+    target = (guard._POLICY, "DisableCurrentUserRun")
+    journal = (guard._JOURNAL, "Recovery")
+    store[target] = [guard._DWORD, 0]
+    temporary = [guard._DWORD, 1]
+    original = guard._write
+
+    def write(path, name, value):
+        original(path, name, value)
+        if (path, name) == journal and value is not None:
+            store[target] = temporary
+
+    monkeypatch.setattr(guard, "_write", write)
+    host = guard.StartupGuard(Mock())
+    host.begin_if_fresh(None, None)
+    host.restore()
+    assert not any(write[:2] == target for write in writes)
+    assert store[target] == temporary
+    assert journal not in store and not acquired[0]
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "flush_failure"])
+def test_ordinary_rollback_does_not_replay_a_pending_but_unattempted_write(
+    sandbox, monkeypatch, interrupt
+):
+    store, writes, _, acquired = sandbox
+    first = (guard._POLICY, "DisableCurrentUserRun")
+    pending = (guard._CLICK, "DisableClickToDo")
+    journal = (guard._JOURNAL, "Recovery")
+    temporary = [guard._DWORD, 1]
+    original = guard._write
+    cancelled = Event()
+
+    def write(path, name, value):
+        original(path, name, value)
+        if (path, name) == journal and value is not None and first in store:
+            store[pending] = temporary
+            if interrupt == "flush_failure":
+                raise OSError("journal was set, but its flush failed")
+            cancelled.set()
+
+    monkeypatch.setattr(guard, "_write", write)
+    guard.StartupGuard(Mock()).begin(cancelled)
+    assert first not in store and not acquired[0]
+    assert store[pending] == temporary
+    assert not any(write[:2] == pending for write in writes)
+    assert journal not in store
+
+
+@pytest.mark.parametrize("crash_at", ["journal", "target"])
+def test_crash_recovers_attempted_prefix_and_at_most_one_pending_write(
+    sandbox, monkeypatch, crash_at
+):
+    store, _, _, acquired = sandbox
+    first = (guard._POLICY, "DisableCurrentUserRun")
+    pending = (guard._CLICK, "DisableClickToDo")
+    journal = (guard._JOURNAL, "Recovery")
+    temporary = [guard._DWORD, 1]
+    original = guard._write
+
+    class HostKilled(BaseException):
+        pass
+
+    def write(path, name, value):
+        original(path, name, value)
+        if crash_at == "journal":
+            if (path, name) == journal and value is not None and first in store:
+                raise HostKilled
+        elif (path, name) == pending and value == temporary:
+            raise HostKilled
+
+    monkeypatch.setattr(guard, "_write", write)
+    host = guard.StartupGuard(Mock())
+    with pytest.raises(HostKilled):
+        host.begin_if_fresh(None, None)
+    assert store[first] == temporary
+    assert host._load() == [[*first, None, temporary], [*pending, None, temporary]]
+    assert (pending in store) == (crash_at == "target")
+
+    # The watchdog's stack is gone; only its durable record is available.
+    acquired[0] = False
+    guard.StartupGuard(Mock()).recover_after_crash()
+    assert not store and not acquired[0]
+
+
+def test_ordinary_rollback_includes_a_write_that_failed_after_changing_value(
+    sandbox, monkeypatch
+):
+    store, _, _, acquired = sandbox
+    first = (guard._POLICY, "DisableCurrentUserRun")
+    original = guard._write
+
+    def write(path, name, value):
+        original(path, name, value)
+        if (path, name) == first and value == [guard._DWORD, 1]:
+            raise OSError("write outcome is uncertain")
+
+    monkeypatch.setattr(guard, "_write", write)
+    guard.StartupGuard(Mock()).begin_if_fresh(None, None)
+    assert not store and not acquired[0]

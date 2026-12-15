@@ -57,11 +57,12 @@ def _read(path, name):
 def _write(path, name, data):
     import winreg
 
+    access = winreg.KEY_SET_VALUE
+    if path == _JOURNAL:
+        access |= winreg.KEY_QUERY_VALUE  # RegFlushKey requires this right.
     if data is None:
         try:
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE
-            ) as key:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, access) as key:
                 winreg.DeleteValue(key, name)
                 if path == _JOURNAL:
                     winreg.FlushKey(key)
@@ -71,9 +72,7 @@ def _write(path, name, data):
     kind, value = data
     if kind == _BINARY:
         value = bytes.fromhex(value)
-    with winreg.CreateKeyEx(
-        winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE
-    ) as key:
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, access) as key:
         winreg.SetValueEx(key, name, 0, kind, value)
         if path == _JOURNAL:
             winreg.FlushKey(key)
@@ -159,6 +158,7 @@ class StartupGuard:
         self.log = log
         self.lock = None
         self.deadline = None
+        self._attempted = None
 
     def _warn(self, reason):
         self.log("startup_guard", level="warning", reason=reason)
@@ -179,9 +179,10 @@ class StartupGuard:
         value = [_SZ, json.dumps({"rows": rows})] if rows else None
         _write(_JOURNAL, "Recovery", value)
 
-    def _restore_locked(self):
+    def _restore_locked(self, rows=None):
         try:
-            rows = self._load()
+            if rows is None:
+                rows = self._load()
             if rows is None:
                 return True
             remaining = []
@@ -232,27 +233,41 @@ class StartupGuard:
                 row = [path, name, _read(path, name), applied]
                 if _valid_row(row):
                     rows.append(row)
-            # Never change startup controls until their complete recovery record is durable.
-            if cancelled is not None and cancelled.is_set():
-                self.restore()
-                return
-            if not rows:
+            if not rows or (cancelled is not None and cancelled.is_set()):
                 self.restore()
                 return
             now = time.monotonic_ns()
-            self.deadline = budget(now) if budget else now + _GRACE * 10**9
-            if self.deadline <= now:
-                self.restore()
-                return
-            self._save(rows)
-            for path, name, previous, applied in rows:
-                if time.monotonic_ns() >= self.deadline or (
+            deadline = self.deadline = budget(now) if budget else now + _GRACE * 10**9
+
+            def stopped():
+                return time.monotonic_ns() >= deadline or (
                     cancelled is not None and cancelled.is_set()
-                ):
-                    self.restore()
+                )
+
+            attempted = []
+            for row in rows:
+                if stopped():
                     break
-                if _read(path, name) == previous:
-                    _write(path, name, applied)
+                path, name, previous, applied = row
+                if _read(path, name) != previous:
+                    continue
+                if stopped():
+                    break
+                # Persist only the attempted prefix and the single next write.
+                # On a crash that last write is ambiguous, so replay checks the value.
+                self._attempted = attempted
+                self._save([*attempted, row])
+                if stopped():
+                    break
+                if _read(path, name) != previous:
+                    self._save(attempted)
+                    continue
+                if stopped():
+                    break
+                attempted.append(row)
+                _write(path, name, applied)
+            if not attempted or stopped():
+                self.restore()
         except Exception:
             self._warn("suppression_failed")
             self.restore()
@@ -266,8 +281,12 @@ class StartupGuard:
             return
         manager, self.lock = self.lock, None
         self.deadline = None
+        attempted, self._attempted = self._attempted, None
         try:
-            self._restore_locked()
+            # Ordinary rollback knows which writes we reached, even if we stopped
+            # after persisting an intention or if saving it failed partway through.
+            if attempted is not None:
+                self._restore_locked(attempted)
         finally:
             try:
                 manager.__exit__(None, None, None)
