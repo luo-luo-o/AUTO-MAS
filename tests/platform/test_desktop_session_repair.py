@@ -6,11 +6,24 @@ import subprocess
 import sys
 from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 from uuid import uuid4
 
 import pytest
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="需要 Windows 事件")
+
+
+@pytest.fixture(autouse=True)
+def isolate_startup_watchdog(monkeypatch):
+    """模拟连接不应启用针对执行测试的真实 Windows 用户的自启守卫。"""
+    from app.core.desktop_session import host
+
+    monkeypatch.setattr(
+        host,
+        "StartupGuardWatchdog",
+        create_autospec(host.StartupGuardWatchdog, spec_set=True),
+    )
 
 
 @pytest.mark.parametrize("commit", [True, False])
