@@ -1258,8 +1258,23 @@ def resolve_host_dependencies_and_constraints(
         else None
     )
     if bound_target:
-        if pyproject_toml is not None and uv_lock is not None:
-            # 先核对请求自带的宿主文件本身是否可解析，再比对是否与目标载体一致。
+        project_mismatch = (
+            pyproject_toml is not None
+            and target_project is not None
+            and pyproject_toml.replace("\r\n", "\n")
+            != target_project.replace("\r\n", "\n")
+        )
+        lock_mismatch = (
+            uv_lock is not None
+            and target_lock is not None
+            and uv_lock.replace("\r\n", "\n") != target_lock.replace("\r\n", "\n")
+        )
+        if (
+            (project_mismatch or lock_mismatch)
+            and pyproject_toml is not None
+            and uv_lock is not None
+        ):
+            # 只有不一致时才检查请求文件的格式，以保留原错误优先级。
             try:
                 _extract_host_deps_from_lock(
                     pyproject_text=pyproject_toml,
@@ -1283,16 +1298,12 @@ def resolve_host_dependencies_and_constraints(
                 raise SolverInputError(
                     "INVALID_HOST_LOCK", f"目标宿主锁文件含无效依赖或版本：{exc}"
                 ) from exc
-        if (
-            pyproject_toml is not None
-            and target_project is not None
-            and pyproject_toml != target_project
-        ):
+        if project_mismatch:
             raise SolverInputError(
                 "TARGET_HOST_METADATA_MISMATCH",
                 "请求中的 pyproject.toml 与已验证的目标源码不一致",
             )
-        if uv_lock is not None and target_lock is not None and uv_lock != target_lock:
+        if lock_mismatch:
             raise SolverInputError(
                 "TARGET_HOST_METADATA_MISMATCH",
                 "请求中的 uv.lock 与已验证的目标源码不一致",

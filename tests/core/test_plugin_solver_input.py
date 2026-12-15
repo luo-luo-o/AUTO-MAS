@@ -1900,6 +1900,20 @@ def test_bound_target_rejects_mismatched_request_host_metadata(tmp_path: Path):
     assert matches["status"] == "ok"
     assert matches["solverInput"]["hostDependencies"] == ["example>=1"]
 
+    windows_input = build_offline_solver_input(
+        base.model_copy(
+            update={
+                "pyprojectToml": target_pyproject.replace("\n", "\r\n"),
+                "uvLock": target_lock.replace("\n", "\r\n"),
+            }
+        ),
+        data_root=data_root,
+        staged_source_root=staged,
+    )
+    assert windows_input["status"] == "ok"
+    for key in ("hostDependencies", "hostConstraints"):
+        assert windows_input["solverInput"][key] == matches["solverInput"][key]
+
     for override in (
         {"pyprojectToml": target_pyproject.replace('"example>=1"', '"other-lib"')},
         {"uvLock": target_lock.replace('name = "example"', 'name = "other-lib"')},
@@ -2059,6 +2073,32 @@ async def test_broken_bundled_manifest_sets_query_incomplete_online_and_offline(
     assert detail["code"] == "QUERY_INCOMPLETE"
     assert detail["queryIncomplete"] is True
     assert detail["retryable"] is True
+
+
+@pytest.mark.asyncio
+async def test_online_solver_invalid_field_returns_safe_structured_422():
+    from fastapi import FastAPI
+
+    from app.api.plugin import router as plugin_router
+
+    app = FastAPI()
+    app.include_router(plugin_router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 50000)),
+        base_url="http://127.0.0.1:36164",
+    ) as client:
+        payload = {"operationKind": "private-invalid-fixture"}
+        response = await client.post("/api/plugin/solver-input", json=payload)
+        forbidden = await client.post(
+            "/api/plugin/solver-input",
+            json=payload,
+            headers={"Origin": "https://example.com"},
+        )
+    assert response.status_code == 422
+    assert response.json() == {
+        "detail": {"code": "INVALID_INPUT", "message": "求解输入请求参数无效"}
+    }
+    assert forbidden.status_code == 403
 
 
 def test_staged_source_missing_version_or_lock_is_incomplete(tmp_path: Path):

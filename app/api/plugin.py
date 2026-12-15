@@ -689,11 +689,19 @@ async def export_segmented_issue_report(
     include_in_schema=False,
 )
 async def build_online_solver_input(
-    body: SolverInputRequest = Body(default_factory=SolverInputRequest),
+    body: dict[str, Any] = Body(default_factory=dict),
 ) -> dict[str, Any]:
     """在线构造与启动修复等价的联合求解输入及可展示插件条目（只读、仅本机客户端）。"""
     try:
-        return await build_online_solver_input_snapshot(body)
+        request = SolverInputRequest.model_validate(body)
+    except ValidationError as exc:
+        logger.warning("在线求解输入请求模型校验失败（{} 项）", exc.error_count())
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_INPUT", "message": "求解输入请求参数无效"},
+        ) from exc
+    try:
+        return await build_online_solver_input_snapshot(request)
     except SolverInputError as exc:
         raise HTTPException(
             status_code=422,
