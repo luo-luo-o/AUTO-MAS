@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
 
+from .rdp_logon import is_logon_failure
+
 _GRACE = 180
 _POLICY = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer"
 _CLICK = r"Software\Microsoft\Windows\Shell\ClickToDo"
@@ -143,11 +145,21 @@ def _valid_row(row):
     )
 
 
-def _terminal_viewer_event(event, state, name):
+def _terminal_viewer_event(event, state, name, native_codes):
     return (
         event == "fatal_error"
         or (event == "state" and state == "disconnected")
-        or (event == "rdp_event" and name in {"logon_error", "fatal_error"})
+        or (
+            event == "rdp_event"
+            and (
+                name in {"disconnected", "fatal_error"}
+                or (
+                    name == "logon_error"
+                    and bool(native_codes)
+                    and is_logon_failure(native_codes[0])
+                )
+            )
+        )
     )
 
 
@@ -204,9 +216,14 @@ class StartupGuard:
             self.begin()
 
     def viewer_event(
-        self, event: str, state: str | None = None, name: str | None = None
+        self,
+        event: str,
+        state: str | None = None,
+        name: str | None = None,
+        *,
+        native_codes: tuple[int, ...] = (),
     ):
-        if _terminal_viewer_event(event, state, name):
+        if _terminal_viewer_event(event, state, name, native_codes):
             self.restore()
 
     def begin(self, cancelled: Event | None = None, *, budget=None):
@@ -362,9 +379,14 @@ class StartupGuardWatchdog:
                 self.done.set()
 
     def viewer_event(
-        self, event: str, state: str | None = None, name: str | None = None
+        self,
+        event: str,
+        state: str | None = None,
+        name: str | None = None,
+        *,
+        native_codes: tuple[int, ...] = (),
     ):
-        if _terminal_viewer_event(event, state, name):
+        if _terminal_viewer_event(event, state, name, native_codes):
             self.restore()
 
     def restore(self, *, timeout: float = 0.25):

@@ -48,14 +48,38 @@ def verified_inbox_path(
         case "shellhost.exe" | "searchapp.exe":
             if path.is_relative_to(windows / "SystemApps"):
                 return True
+        case "useroobebroker.exe":
+            if path.parent == windows / "System32/oobe":
+                return True
 
     if name in _SYSTEM32:
         return path.parent in {windows, windows / "System32", windows / "SysWOW64"}
     if name not in _WIDGETS or not program_files:
         return False
-    package = path.parent.name.casefold()
+
+    windows_apps = PureWindowsPath(program_files) / "WindowsApps"
+    if not path.is_relative_to(windows_apps):
+        return False
+    parts = path.relative_to(windows_apps).parts
+    if len(parts) not in (2, 3):
+        return False
+    package, *subdirs, _ = (part.casefold() for part in parts)
+    # Package full name: Name_Version_Architecture_ResourceId_PublisherId.
+    identity = package.split("_")
+    if len(identity) != 5:
+        return False
+    family, version, architecture, resource, publisher = identity
+    if not version or not architecture or resource:
+        return False
+    if (family, publisher) == (
+        "microsoftwindows.client.webexperience",
+        "cw5n1h2txyewy",
+    ):
+        return not subdirs or (
+            subdirs == ["dashboard"] and name in {"widgets.exe", "widgetservice.exe"}
+        )
     return (
-        path.parent.parent == PureWindowsPath(program_files) / "WindowsApps"
-        and package.startswith("microsoftwindows.client.webexperience_")
-        and package.endswith("__cw5n1h2txyewy")
+        (family, publisher) == ("microsoft.widgetsplatformruntime", "8wekyb3d8bbwe")
+        and subdirs == ["widgetservice"]
+        and name == "widgetservice.exe"
     )

@@ -90,7 +90,7 @@ def test_exit_restores_immediately_and_retry_does_not_extend_window(sandbox, sto
     if stop == "cancel":
         host.restore()
     elif stop == "logon_error":
-        host.viewer_event("rdp_event", name="logon_error")
+        host.viewer_event("rdp_event", name="logon_error", native_codes=(0,))
     elif stop == "timeout":
         clock[0] = initial_deadline
         host.tick()
@@ -158,8 +158,8 @@ def test_actual_fatal_event_and_retry_budget(sandbox):
     host.begin_if_fresh(None, lambda: None)
     original_deadline = host.deadline
     assert switch in store
-    for event in ("fatal_error", "logon_error"):
-        host.viewer_event("rdp_event", name=event)
+    for event, codes in (("fatal_error", ()), ("logon_error", (0,))):
+        host.viewer_event("rdp_event", name=event, native_codes=codes)
         assert host.done.wait(1) and switch not in store
         assert (guard._JOURNAL, "Recovery") not in store
         clock[0] += 45 * 10**9
