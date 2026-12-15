@@ -21,6 +21,7 @@ from .native import (
     session_state,
     user32,
 )
+from .rdp_logon import is_logon_failure
 
 CLSID = "{A0C63C30-F08D-4AB4-907C-34905D770C7D}"
 WINDOW_CLASS = "AutoMasDesktopSession"
@@ -418,15 +419,7 @@ class RdpViewer:
                 self.login_complete = True
                 self.logon_error = None
             elif name == "logon_error":
-                if args[0] in {
-                    0,
-                    1,
-                    -1,
-                    -1073741715,
-                    -1073741714,
-                    -1073741276,
-                    -1073741260,
-                }:
+                if args and is_logon_failure(args[0]):
                     self.logon_error = args[0]
             elif name == "disconnected":
                 if self.phase == "disconnected":
