@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager, nullcontext, suppress
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -122,12 +123,20 @@ def test_crash_recovery_does_not_race_active_host_and_is_idempotent(sandbox):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="需要 Windows SID 命名互斥体")
-def test_named_mutex_serializes_processes():
+def test_named_mutex_serializes_processes(monkeypatch):
+    from app.utils.windows.desktop_session import credentials
+
+    test_sid = f"test-{uuid4().hex}"
+    monkeypatch.setattr(credentials, "current_identity", lambda: ("test", test_sid))
     code = (
-        "from app.utils.windows.desktop_session.startup_guard import _user_lock\n"
-        "with _user_lock() as acquired:\n"
+        "from contextlib import nullcontext\n"
+        "from app.utils.windows.desktop_session import credentials, startup_guard as guard\n"
+        f"credentials.current_identity = lambda: ('test', {test_sid!r})\n"
+        "guard._profile_lock = lambda: nullcontext(True)\n"
+        "with guard._user_lock() as acquired:\n"
         "    print(acquired)"
     )
+    monkeypatch.setattr(guard, "_profile_lock", lambda: nullcontext(True))
     with guard._user_lock() as acquired:
         assert acquired
         process = subprocess.run(
@@ -138,6 +147,73 @@ def test_named_mutex_serializes_processes():
             timeout=15,
         )
         assert process.stdout.strip().splitlines()[-1] == "False"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="需要 Windows 原生文件共享锁")
+def test_profile_file_serializes_without_a_shared_session_mutex(tmp_path):
+    path = tmp_path / "StartupGuard.lock"
+    code = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from app.utils.windows.desktop_session.startup_guard import _profile_lock\n"
+        "with _profile_lock(Path(sys.argv[1])) as acquired:\n"
+        "    print(acquired)"
+    )
+
+    def other_process():
+        process = subprocess.run(
+            [sys.executable, "-c", code, str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        return process.stdout.strip().splitlines()[-1]
+
+    with guard._profile_lock(path) as acquired:
+        assert acquired
+        assert other_process() == "False"
+    assert path.stat().st_size == 0
+    assert other_process() == "True"
+
+
+def test_profile_file_lock_contention_fails_closed_and_releases_handle(monkeypatch):
+    class FileError(Exception):
+        def __init__(self, winerror):
+            self.winerror = winerror
+
+    path = Path("profile/StartupGuard.lock")
+    handle = Mock()
+    create = Mock(side_effect=[handle, FileError(32), FileError(5)])
+    monkeypatch.setitem(sys.modules, "pywintypes", SimpleNamespace(error=FileError))
+    monkeypatch.setitem(
+        sys.modules, "winerror", SimpleNamespace(ERROR_SHARING_VIOLATION=32)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32file",
+        SimpleNamespace(CreateFile=create, FILE_FLAG_OPEN_REPARSE_POINT=0x00200000),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "win32con",
+        SimpleNamespace(
+            GENERIC_READ=0x80000000, GENERIC_WRITE=0x40000000, OPEN_ALWAYS=4
+        ),
+    )
+    with guard._profile_lock(path) as acquired:
+        assert acquired
+        with guard._profile_lock(path) as other:
+            assert not other
+        handle.Close.assert_not_called()
+    handle.Close.assert_called_once_with()
+    with pytest.raises(FileError):
+        with guard._profile_lock(path):
+            pytest.fail("permission failures must not allow journal access")
+    assert all(
+        call.args == (str(path), 0xC0000000, 0, None, 4, 0x00200000, None)
+        for call in create.call_args_list
+    )
 
 
 def test_watchdog_restores_while_host_does_not_tick(sandbox, monkeypatch):
@@ -215,7 +291,12 @@ def test_restore_failure_preserves_record_for_later_recovery(sandbox, monkeypatc
     assert switch not in store
 
 
-def test_mutex_native_calls_use_parent_session_namespace(monkeypatch):
+@pytest.mark.parametrize("profile_available", [True, False])
+def test_mutex_native_calls_use_parent_session_namespace(
+    monkeypatch, profile_available
+):
+    profile_lock = Mock(return_value=nullcontext(profile_available))
+    monkeypatch.setattr(guard, "_profile_lock", profile_lock)
     handle = Mock()
     create = Mock(return_value=handle)
     wait = Mock(side_effect=[0, 258])
@@ -233,7 +314,7 @@ def test_mutex_native_calls_use_parent_session_namespace(monkeypatch):
         SimpleNamespace(current_identity=lambda: ("user", "S-1-test")),
     )
     with guard._user_lock() as acquired:
-        assert acquired
+        assert acquired == profile_available
     with guard._user_lock() as acquired:
         assert not acquired
     assert all(
@@ -241,6 +322,7 @@ def test_mutex_native_calls_use_parent_session_namespace(monkeypatch):
         for call in create.call_args_list
     )
     release.assert_called_once_with(handle)
+    profile_lock.assert_called_once_with()
     assert handle.Close.call_count == 2
 
 

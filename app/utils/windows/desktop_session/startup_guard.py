@@ -26,6 +26,43 @@ _SZ = 1
 
 
 @contextmanager
+def _profile_lock(path: Path | None = None):
+    import win32con
+    import win32file
+    from pywintypes import error
+    from winerror import ERROR_SHARING_VIOLATION
+
+    if path is None:
+        from win32com.shell import shell, shellcon
+
+        folder = Path(shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, 0, 0))
+        if not folder.is_absolute():
+            raise OSError("LocalAppData is not an absolute path")
+        path = folder / "AUTO-MAS.StartupGuardBeta1.lock"
+    # Share mode 0 serializes access to the same profile across Windows sessions.
+    # Keep this empty sentinel; Windows releases the handle even if Host dies.
+    try:
+        handle = win32file.CreateFile(
+            str(path),
+            win32con.GENERIC_READ | win32con.GENERIC_WRITE,
+            0,
+            None,
+            win32con.OPEN_ALWAYS,
+            win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    except error as exc:
+        if exc.winerror != ERROR_SHARING_VIOLATION:
+            raise
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        handle.Close()
+
+
+@contextmanager
 def _user_lock():
     import win32event
 
@@ -36,7 +73,11 @@ def _user_lock():
     acquired = False
     try:
         acquired = win32event.WaitForSingleObject(handle, 0) in (0, 0x80)
-        yield acquired
+        if not acquired:
+            yield False
+            return
+        with _profile_lock() as profile_acquired:
+            yield profile_acquired
     finally:
         try:
             if acquired:
@@ -164,7 +205,7 @@ def _terminal_viewer_event(event, state, name, native_codes):
 
 
 class StartupGuard:
-    """Hold a SID-scoped process lock from journal creation through restoration."""
+    """Hold the session and profile locks from journal creation through restoration."""
 
     def __init__(self, log):
         self.log = log

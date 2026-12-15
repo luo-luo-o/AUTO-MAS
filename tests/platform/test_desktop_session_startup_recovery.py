@@ -69,14 +69,18 @@ async def test_still_running_backend_recovers_after_host_dies(monkeypatch):
 @pytest.mark.asyncio
 async def test_killed_host_abandons_mutex_and_backend_restores_test_registry(
     monkeypatch,
+    tmp_path,
 ):
     import winreg
 
-    # Use both a test-only mutex name and temporary keys; do not interfere with MAS.
+    # Isolate the two locks as well as the registry keys from any running MAS.
     from app.utils.windows.desktop_session import credentials
 
     test_sid = f"test-{uuid4().hex}"
     monkeypatch.setattr(credentials, "current_identity", lambda: ("test", test_sid))
+    lock_path = tmp_path / "startup-recovery.lock"
+    profile_lock = startup_guard._profile_lock
+    monkeypatch.setattr(startup_guard, "_profile_lock", lambda: profile_lock(lock_path))
     prefix = rf"Software\AUTO-MAS-Tests-{test_sid}"
     policy, journal = prefix + r"\Policy", prefix + r"\Recovery"
     key = policy, "TestStartupValue"
@@ -84,16 +88,19 @@ async def test_killed_host_abandons_mutex_and_backend_restores_test_registry(
     monkeypatch.setattr(startup_guard, "_JOURNAL", journal)
     monkeypatch.setattr(startup_recovery, "_POLL_SECONDS", 0.05)
     code = (
+        "import sys\n"
+        "from pathlib import Path\n"
         "from threading import Event\n"
-        "from app.utils.windows.desktop_session import credentials\n"
+        "from app.utils.windows.desktop_session import credentials, startup_guard as guard\n"
         f"credentials.current_identity = lambda: ('test', {test_sid!r})\n"
-        "from app.utils.windows.desktop_session.startup_guard import _user_lock\n"
-        "with _user_lock() as acquired:\n"
+        "profile_lock = guard._profile_lock\n"
+        "guard._profile_lock = lambda: profile_lock(Path(sys.argv[1]))\n"
+        "with guard._user_lock() as acquired:\n"
         "    print(acquired, flush=True)\n"
         "    Event().wait(20)\n"
     )
     child = subprocess.Popen(
-        [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True
+        [sys.executable, "-c", code, str(lock_path)], stdout=subprocess.PIPE, text=True
     )
     try:
         async with asyncio.timeout(5):
