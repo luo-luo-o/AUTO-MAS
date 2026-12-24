@@ -34,9 +34,14 @@ def mock_session_catalog(monkeypatch, *, local_config=None):
 
 
 def mock_adapter_capability(monkeypatch):
-    check = AsyncMock(return_value=None)
-    declaration = Mock(execution_session_reason=check)
+    from app.models.task import TaskMode
+
+    declaration = Mock(
+        supported_modes=(TaskMode.AUTO_PROXY,),
+        prepare_auto_proxy=None,
+        shared_slots=None,
+    )
     monkeypatch.setattr(
         Plugin, "execution_adapter", lambda entry: nullcontext((declaration, "test"))
     )
-    return check
+    return declaration

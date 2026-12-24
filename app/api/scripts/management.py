@@ -47,6 +47,7 @@ from app.config.errors import ConfigAggregateError
 from app.config.wire import ConfigInput, ConfigPayload
 from app.core import Config
 from app.core.game_calendar import calendar_script_games
+from app.execution_session.admission import ExecutionSessionReason
 from app.models.config.script import reject_invalid_log_formats
 from app.models.schema import (
     ConfigSnapshotOut,
@@ -57,7 +58,6 @@ from app.models.schema import (
     UserInBase,
 )
 from app.models.script_access import script_users
-from app.plugin.base.script import ExecutionSessionReason
 from app.utils import get_logger
 
 BAAHConfig = ConfigPayload[_config_models.BAAHConfig]
@@ -274,7 +274,7 @@ async def get_script(script: ScriptGetIn = Body(...)) -> ScriptGetOut:
 
             entry = Config.ScriptConfig[script.scriptId]
             editor = config_editor_context(entry)
-            reason = await query_task_reason(entry)
+            reason = query_task_reason(entry)
             desktop_session_supported = reason is None
         index = [
             ScriptIndexItem(

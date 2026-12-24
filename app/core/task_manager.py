@@ -494,14 +494,14 @@ class _TaskManager:
                     if target.kind == "main" and confirmed_from is not None:
                         # 明确授权只允许将当时不兼容的项发到主桌面。能力恢复、
                         # 插件卸载或检查异常都不能沿用这个授权。
-                        reason = await query_task_reason(entry, confirmed_from)
+                        reason = query_task_reason(entry, confirmed_from)
                         if reason != "unsupported_config":
                             from app.execution_session.temporary import (
                                 TemporaryPlanChanged,
                             )
 
                             raise TemporaryPlanChanged()
-                    elif reason := await query_task_reason(entry, target):
+                    elif reason := query_task_reason(entry, target):
                         if confirmed_from is not None:
                             from app.execution_session.temporary import (
                                 TemporaryPlanChanged,
@@ -509,7 +509,7 @@ class _TaskManager:
 
                             raise TemporaryPlanChanged()
                         raise ValueError(reason_message(reason))
-                # 插件探测期间模式可独立切换。纯主桌面确认不占用分身，
+                # 建树期间模式可独立切换。纯主桌面确认不占用分身，
                 # 也要在最后一次等待后确认仍是同一份计划。
                 if prepared is not None:
                     prepared.validate(day=day)

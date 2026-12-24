@@ -23,6 +23,8 @@ from app.execution_session.preview_requests import RetiredPreviewRequests
 from app.execution_session.temporary import (
     CHILD,
     TemporaryPlanChanged,
+    blocking_reason,
+    can_connect,
     launch,
     plan_revision,
     preview,
@@ -343,8 +345,8 @@ async def temporary_start(selection: TemporaryStart) -> dict[str, Any]:
                 row["planRevision"] = plan_revision(uid, session, items)
                 if not items:
                     row["code"] = "no_runnable_tasks"
-                elif any(item.reason == "plugin_unavailable" for item in items):
-                    row.update(code="unsupported_target", reason="plugin_unavailable")
+                elif reason := blocking_reason(items):
+                    row.update(code="unsupported_target", reason=reason)
                 row["items"] = [
                     dict(
                         itemId=str(item.item_id),
@@ -380,7 +382,7 @@ async def temporary_start(selection: TemporaryStart) -> dict[str, Any]:
         except (ValueError, RuntimeError):
             row["code"] = "dispatch_failed"
     if selection.preview:
-        # 后一个目标探测期间，先前的候选也可能已被删除或跨过执行日。
+        # 后一个目标预览期间，先前的候选也可能已被删除或跨过执行日。
         for row in results:
             if row["code"]:
                 continue
@@ -432,7 +434,7 @@ async def attach(view: View, request: Request) -> dict[str, Any]:
         async with ChangeGate.session_operation():
             # 仅临时任务传入版本。手动预览和已受理任务的自动连接不走此分支。
             if view.expectedRevisions is not None and not any(
-                structure_matches(uid, CHILD, version)
+                can_connect(uid, version)
                 for uid, version in view.expectedRevisions.items()
             ):
                 return {"code": "temporary_plan_changed"}

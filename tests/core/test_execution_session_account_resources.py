@@ -1266,13 +1266,16 @@ async def test_real_l3_shares_task_results_without_using_editor_rules(tmp_path):
             def build_worker(self, user, config, *, device=None):
                 return ProbeWorker(self, user, config, device=device)
 
+        from app.plugin.base.script import ScriptTypeDecl
+
+        decl = ScriptTypeDecl(TaskScript, TaskUser, ProbeExpander)
         l2 = ScriptExpander(task, _TaskManager())
 
         async def main(expected, change=0):
             probe = ProbeExpander(entry, expected, change)
             ticket = await entry.lock_x(cascade=False)
             try:
-                await l2._run_plugin(probe)
+                await l2._run_plugin(probe, decl, {})
                 assert probe.error is None and user.status == "完成"
             finally:
                 await entry.unlock(ticket)
@@ -1327,7 +1330,7 @@ async def test_real_l3_shares_task_results_without_using_editor_rules(tmp_path):
         task.info.mode = TaskMode.SCRIPT_CONFIG
         await task.commit()
         editor = Editor(entry, 5)
-        await l2._run_plugin(editor)
+        await l2._run_plugin(editor, decl, {})
         assert editor.error is None and account.recipe.prepared == '{"ok":true}'
         # 普通设置保存仍走原入口。
         await account.update(account.validate_update({"recipe": {"limit": 14}}))

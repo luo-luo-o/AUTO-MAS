@@ -67,9 +67,8 @@ class ExampleAdapterPlugin(ScriptAdapterPlugin):
         expander_class=ExampleExpander,
         supported_modes=(TaskMode.SCRIPT_VIEW,),
         restore_pools=RESTORE_POOLS,  # 可选：配置恢复池
-        execution_session_check=check_session,  # 可选：非主执行会话能力校验
-        execution_session_used_slots=used_slots,  # 可选：主进程计算共享安装槽位
-        execution_session_prepare=prepare_session,  # 可选：非主会话启动前的主进程准备
+        shared_slots=used_slots,  # 可选，使用完整配置计算共享槽位
+        prepare_auto_proxy=prepare,  # 可选，自动代理执行前的安装准备
     )
 ```
 

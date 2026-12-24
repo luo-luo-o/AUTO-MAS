@@ -348,7 +348,7 @@ async def test_options_scope(scheduler, monkeypatch):
                     mode, selection, temporary_sessions={sid: (sid, child)}
                 )
         if target != "main":
-            capability.return_value = "unsupported_config"
+            capability.supported_modes = (TaskMode.SCRIPT_VIEW,)
             assert options("queue_item", scriptId=str(sid), enabled_only=True) == [
                 "main"
             ]
@@ -361,7 +361,7 @@ async def test_options_scope(scheduler, monkeypatch):
             with pytest.raises(ValueError, match="unsupported_config"):
                 await manager.start(TaskMode.AUTO_PROXY, selection)
             assert not catalog.has_work(child)
-            capability.return_value = None
+            capability.supported_modes = (TaskMode.AUTO_PROXY,)
         uid = await manager.start(TaskMode.AUTO_PROXY, selection)
         run = manager.task_handler[uid]
         await asyncio.wait_for(run.accomplish.wait(), 3)
@@ -700,7 +700,6 @@ async def test_real_l3_replays_validation_and_derived_result(
     import os
     import sys
     from contextlib import ExitStack, nullcontext
-    from dataclasses import replace
     from unittest.mock import AsyncMock, Mock
     from uuid import uuid4
 
@@ -834,7 +833,6 @@ class PLUGIN(ScriptAdapterPlugin):
         script_type=SyntheticScriptConfig,
         user_type=SyntheticUserConfig,
         expander_class=SyntheticExpander,
-        execution_session_check=lambda config, ctx: None,
     )
 """,
         encoding="utf-8",
@@ -883,7 +881,7 @@ class PLUGIN(ScriptAdapterPlugin):
         manager.register(provider)
         monkeypatch.setattr(script_expander, "sessions", manager)
         monkeypatch.setattr(Config, "work_path", tmp_path / "work")
-        decl = replace(PLUGIN.decl, execution_session_check=lambda config, ctx: None)
+        decl = PLUGIN.decl
         monkeypatch.setattr(
             Plugin,
             "execution_adapter",
@@ -1364,7 +1362,7 @@ async def test_temporary_child_is_per_item_and_never_changes_defaults(
             payload={"Info": {"ScriptId": str(sid), "ExecutionSession": "main"}},
         )
     await items.commit()
-    decl = SimpleNamespace(execution_session_reason=AsyncMock(return_value=None))
+    decl = SimpleNamespace(supported_modes=(TaskMode.AUTO_PROXY,))
     monkeypatch.setattr(
         Plugin, "execution_adapter", lambda entry: nullcontext((decl, "test"))
     )
@@ -1424,7 +1422,7 @@ async def test_temporary_child_is_per_item_and_never_changes_defaults(
     assert result["executionSession"] == "main"
     assert await sessions_for(UUID(result["taskId"])) == ["main"]
     with monkeypatch.context() as changed:
-        changed.setattr(temporary, "query_task_reason", AsyncMock(return_value=None))
+        changed.setattr(temporary, "query_task_reason", lambda *_: None)
         assert await launch(qid, allowed, main_only=True) is None
     normal = await manager.start(TaskMode.AUTO_PROXY, {0: {"uid": str(qid)}})
     assert await sessions_for(normal, temporary=False) == ["main"] * 3

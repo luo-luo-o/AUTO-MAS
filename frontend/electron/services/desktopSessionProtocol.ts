@@ -107,7 +107,7 @@ export interface DesktopQueueResult {
   targetKind: 'queue' | 'script' | 'unknown'
   code: string
   label: string
-  reason?: 'unsupported_config' | 'plugin_unavailable' | 'environment_change_pending' | null
+  reason?: 'unsupported_config' | 'invalid_device' | 'plugin_unavailable' | 'environment_change_pending' | null
   executionSession?: 'main'
 }
 

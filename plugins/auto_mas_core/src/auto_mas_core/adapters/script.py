@@ -1,7 +1,4 @@
 from app.plugin.base.script import (
-    ExecutionSessionCheckContext,
-    ExecutionSessionCheckReason,
-    ExecutionSessionProbe,
     FirstAccountMode,
     ScriptAdapterPlugin,
     ScriptTypeDecl,
@@ -25,9 +22,6 @@ from app.task.run_flow import (
 from app.task.user_expander import ScriptSkip
 
 __all__ = [
-    "ExecutionSessionCheckContext",
-    "ExecutionSessionCheckReason",
-    "ExecutionSessionProbe",
     "FirstAccountMode",
     "MODE_WORKERS",
     "AutoProxyWorker",

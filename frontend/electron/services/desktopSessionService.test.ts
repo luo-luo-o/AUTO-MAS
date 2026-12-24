@@ -553,6 +553,11 @@ it.each([
   { code: 'no_runnable_tasks', items: [] },
   {
     code: 'unsupported_target',
+    reason: 'invalid_device',
+    items: [{ itemId: 'one', scriptId: 's', label: 'unbound', reason: 'invalid_device' }],
+  },
+  {
+    code: 'unsupported_target',
     reason: 'plugin_unavailable',
     items: [
       { itemId: 'one', scriptId: 's', label: 'available', reason: null },

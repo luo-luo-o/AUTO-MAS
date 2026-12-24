@@ -15,9 +15,9 @@ from app.core.background_tasks import wait_until_settled
 from app.core.ws import protocol
 from app.execution_session import WorkerLaunchSpec, run_remote_script, sessions
 from app.execution_session.admission import (
-    check_declared_reason,
     query_task_reason,
     reason_message,
+    remote_reason,
 )
 from app.execution_session.errors import SessionCleanupUnconfirmed
 from app.models.config import ScriptEntry
@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from app.execution_session.manager import SessionWorkPlan
     from app.models.config import ScriptConfigType
     from app.models.task import TaskExecuteBase
+    from app.plugin.base.script import ScriptTypeDecl
     from app.task.user_expander import UserExpander
     from app.utils.common.process.scope import TaskProcessScope
 
@@ -309,7 +310,7 @@ class ScriptExpander(TaskBase):
                         or self.dispatcher.plugin_expander is None
                     ):
                         raise ValueError("该托管仅支持主桌面")
-                    if reason := await query_task_reason(entry, target):
+                    if reason := query_task_reason(entry, target):
                         raise ValueError(reason_message(reason))
                     # 会话登录可能需人工确认，等待期间不持托管 X 锁。
                     try:
@@ -365,9 +366,7 @@ class ScriptExpander(TaskBase):
 
                     if lease is not None:
                         with Plugin.execution_adapter(entry) as (decl, module):
-                            if reason := await check_declared_reason(
-                                entry, target, decl
-                            ):
+                            if reason := remote_reason(entry, decl):
                                 raise ValueError(reason_message(reason))
                             paths = await self._prefetch.prepare(script, entry)
                             spec = WorkerLaunchSpec(
@@ -379,24 +378,12 @@ class ScriptExpander(TaskBase):
                                 downloads=tuple(Path(p) for p in paths.values()),
                             )
                             async with self._plugin_scope() as scope:
-                                if self.cancelled or scope.requested:
-                                    raise asyncio.CancelledError
-                                if decl.execution_session_prepare is not None:
-                                    from app.services.common.update.prefetch import (
-                                        prefetch_paths,
-                                    )
-
-                                    # 预下载引用仍由本 L2 持有；主端准备阶段只用本轮副本。
-                                    token = prefetch_paths.set(dict(paths))
-                                    try:
-                                        await decl.execution_session_prepare(
-                                            script, entry
-                                        )
-                                    finally:
-                                        prefetch_paths.reset(token)
-                                # 停止检查可能先于任务取消结束；此时不能再派发子执行器。
-                                if self.cancelled or scope.requested:
-                                    raise asyncio.CancelledError
+                                # 下载期间游戏集合可独立变化，准备前再读一次。
+                                if reason := remote_reason(entry, decl):
+                                    raise ValueError(reason_message(reason))
+                                await self._prepare_auto_proxy(
+                                    scope, decl, script, entry, paths
+                                )
                                 await run_remote_script(
                                     lease, script, entry, module, spec
                                 )
@@ -405,7 +392,7 @@ class ScriptExpander(TaskBase):
                     if declaration is not None:
                         if self.task_info.mode not in declaration.supported_modes:
                             raise PluginPrecheckError("该插件不支持当前执行模式")
-                        await self._prefetch.prepare(script, entry)
+                        paths = await self._prefetch.prepare(script, entry)
                         if self.task_info.mode == TaskMode.AUTO_PROXY:
                             try:
                                 await self._subscribe_device(script, entry)
@@ -433,8 +420,8 @@ class ScriptExpander(TaskBase):
                     plugin.context = self.context.with_params(script.info.params)
                     plugin.history = self.history
                     self._plugin = plugin
+                    await self._run_plugin(plugin, declaration, paths)
                     pre_dispatch_failed = False
-                    await self._run_plugin(plugin)
                     # L3 的异常由生命周期接住；停写未确认同旧专项一样中止整个队列。
                     if isinstance(plugin.error, FluxdownCancelUnconfirmed):
                         raise plugin.error
@@ -553,12 +540,56 @@ class ScriptExpander(TaskBase):
                 await script.append_log(f"托管游戏资源收尾失败：{error}\n")
                 await script.set_state(status="异常")
 
-    async def _run_plugin(self, plugin: UserExpander) -> None:
+    async def _prepare_auto_proxy(
+        self,
+        scope: TaskProcessScope,
+        decl: ScriptTypeDecl,
+        script: TaskScriptItem,
+        entry: ScriptEntry,
+        paths: dict[str, str],
+    ) -> None:
+        """在宿主持锁、持门期间准备一次，下载引用由本轮 L2 负责归还。"""
+        from app.services.common.update.prefetch import prefetch_paths
+
+        if self.cancelled or scope.requested:
+            raise asyncio.CancelledError
+        if decl.prepare_auto_proxy is not None:
+            token = prefetch_paths.set(dict(paths))
+            try:
+                await decl.prepare_auto_proxy(script, entry)
+            finally:
+                prefetch_paths.reset(token)
+            # 停止检查可能先于任务取消结束，此时不能再派发。
+            if self.cancelled or scope.requested:
+                raise asyncio.CancelledError
+
+    async def _run_plugin(
+        self, plugin: UserExpander, decl: ScriptTypeDecl, paths: dict[str, str]
+    ) -> None:
         """为插件运行登记独立进程归属与停止确认，沿当前持锁协程执行完整 L3 生命周期。"""
+        from app.core import Plugin
         from app.task.user_expander import _automatic_task_config
 
-        with _automatic_task_config(plugin.script_config, self.task_info.mode):
-            async with self._plugin_scope():
+        entry = plugin.script_config
+        with ExitStack() as stack:
+            stack.enter_context(_automatic_task_config(entry, self.task_info.mode))
+            async with self._plugin_scope() as scope:
+                if self.task_info.mode == TaskMode.AUTO_PROXY and (
+                    decl.prepare_auto_proxy is not None or decl.shared_slots is not None
+                ):
+                    active, _ = stack.enter_context(Plugin.execution_adapter(entry))
+                    if active is not decl:
+                        raise ValueError("托管插件已替换")
+                    await self._prepare_auto_proxy(
+                        scope, decl, plugin.script_info, entry, paths
+                    )
+                    slots = decl.shared_slots
+                    if slots is not None:
+
+                        async def used_slots(users: list[str]) -> set[int]:
+                            return slots(entry, frozenset(users))
+
+                        plugin.used_slots = used_slots
                 await self.spawn(plugin)
 
     @asynccontextmanager

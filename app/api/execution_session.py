@@ -53,11 +53,13 @@ async def execution_session_options(
             if entry is None:
                 reason = "unavailable"
             else:
-                capability = await query_task_reason(
+                capability = query_task_reason(
                     entry, ExecutionSessionSpec.resolve(option.value)
                 )
                 if capability == "unsupported_config":
                     reason = "unsupported"
+                elif capability == "invalid_device":
+                    reason = "invalid_device"
                 elif capability is not None:
                     reason = "unavailable"
         reasons[option.value] = reason

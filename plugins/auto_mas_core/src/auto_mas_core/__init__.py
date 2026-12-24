@@ -102,7 +102,7 @@ from app.plugin.base import (
 )
 from app.plugin.base.client import ClientControl
 from app.plugin.base.extension import ExtensionRuntime
-from app.plugin.base.script import ExecutionSessionCheckReason, FirstAccountMode
+from app.plugin.base.script import FirstAccountMode
 from app.plugin.errors import PluginBusyError, PluginError, PluginPrecheckError
 from app.plugin.http import plugin_route
 from app.plugin.services import ServiceResolver
@@ -178,7 +178,6 @@ if not TYPE_CHECKING:
 __all__ = [
     "CollectionAddArguments",
     "CollectionChangeEvent",
-    "ExecutionSessionCheckReason",
     "BackgroundTaskGroup",
     "BackgroundTaskHandle",
     "DownloadRequest",

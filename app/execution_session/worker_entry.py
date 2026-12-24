@@ -130,6 +130,7 @@ async def execute(
     from app.models.config.game import GameEntry
     from app.models.config.plan import PlanEntry
     from app.models.notification.report_view import mount_task_policy
+    from app.models.task import TaskMode
     from app.plugin.services import ServiceRegistry
     from app.task.game import acquire_configured_device
     from app.task.user_expander import _automatic_task_config
@@ -158,6 +159,8 @@ async def execute(
     if log is not None:
         log("worker_plugin_imported")
     decl = plugin.decl
+    if decl is None or TaskMode.AUTO_PROXY not in decl.supported_modes:
+        raise SessionUnsupported("子执行器加载的插件不支持自动代理")
     tree = request["tree"]
     if plugin.script_type_key != tree["info"]["script_type"]:
         raise SessionUnsupported("插件类型与托管不符")
@@ -271,7 +274,8 @@ async def execute(
         expander.account_scope = accounts.open
         expander.account_group_scope = accounts.group
         expander.account_game_scope = accounts.game
-        expander.used_slots = accounts.used_slots
+        if decl.shared_slots is not None:
+            expander.used_slots = accounts.used_slots
         if log is not None:
             log("worker_task_started")
         run = asyncio.create_task(expander.run())

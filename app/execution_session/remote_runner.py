@@ -519,9 +519,9 @@ class RemoteL3Runner:
             ):
                 raise SessionUnavailable("共享槽查询超出账号租约")
             with Plugin.execution_adapter(self.entry) as (decl, _):
-                if decl.execution_session_used_slots is None:
+                if decl.shared_slots is None:
                     raise SessionUnsupported("专项未声明共享槽查询")
-                return sorted(decl.execution_session_used_slots(self.entry, selected))
+                return sorted(decl.shared_slots(self.entry, selected))
         if method == "try_user":
             uid = data["uid"]
             locked = await self._lock_user(uid)

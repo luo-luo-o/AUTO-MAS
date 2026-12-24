@@ -17,6 +17,27 @@ if TYPE_CHECKING:
     from app.models.config.game_binding import GameBindingOwner
 
 
+def remote_binding(owner: GameBindingOwner) -> tuple[UUID, UUID] | None:
+    """只读解析当前绑定。账号继承沿用托管票据，实际竞争仍在预约时仲裁。"""
+    from app.config import UiVisibility
+    from app.core import Config
+
+    if owner._ui_visibility("game", "game_id") == UiVisibility.HIDE:
+        return None
+    binding = owner.game
+    if binding.game_id in ("-", "@parent"):
+        return None
+    game = Config.GameConfig.get(binding.game_id)
+    if game is None or game.info.type != "client":
+        raise SessionUnsupported("该执行会话仅支持客户端游戏")
+    if binding.device_id == "-":
+        raise SessionUnsupported("未选择客户端设备")
+    device_id = UUID(str(binding.device_id))
+    if device_id not in game.devices:
+        raise SessionUnsupported("客户端设备不存在或已删除")
+    return game.uid, device_id
+
+
 class GameReservations:
     def __init__(self) -> None:
         self.tickets: dict[str, LockTicket] = {}
@@ -24,22 +45,14 @@ class GameReservations:
     async def reserve(
         self, key: str, owner: GameBindingOwner, *, subscriber: UUID, usage: str
     ) -> Frame | None:
-        from app.config import UiVisibility
-        from app.core import Config, GameManager
+        from app.core import GameManager
 
-        if owner._ui_visibility("game", "game_id") == UiVisibility.HIDE:
+        target = remote_binding(owner)
+        if target is None:
             return None
-        binding = owner.game
-        if binding.game_id in ("-", "@parent"):
-            return None
-        game = Config.GameConfig.get(binding.game_id)
-        if game is None or game.info.type != "client":
-            raise SessionUnsupported("该执行会话仅支持客户端游戏")
-        if binding.device_id == "-":
-            raise SessionUnsupported("未选择客户端设备")
-        device_id = UUID(str(binding.device_id))
+        game_id, device_id = target
         entry, ticket = await GameManager.reserve_remote_client(
-            game.uid,
+            game_id,
             device_id,
             subscriber_id=subscriber,
             usage=usage,

@@ -101,8 +101,9 @@ async def test_extra_script_resets_scope_on_failure(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["success", "error", "cancel", "stopping"])
-async def test_child_prepare_runs_on_host_under_script_lock_and_process_scope(
-    scheduler, monkeypatch, tmp_path, isolated_app_paths, outcome
+@pytest.mark.parametrize("target", ["main", "child_session"])
+async def test_auto_proxy_prepare_runs_once_under_script_lock_and_process_scope(
+    scheduler, monkeypatch, tmp_path, isolated_app_paths, outcome, target
 ):
     import hashlib
     from contextlib import nullcontext
@@ -131,7 +132,7 @@ async def test_child_prepare_runs_on_host_under_script_lock_and_process_scope(
     await scripts.commit()
     entry = scripts[sid]
     info, script, _ = await create_runtime_tree(script_id=str(sid))
-    script.info.execution_session = ExecutionSessionSpec.resolve("child_session")
+    script.info.execution_session = ExecutionSessionSpec.resolve(target)
     await script.commit()
     run = ScriptExpander(info, manager)
     manager.plugin_expander = Mock()
@@ -211,12 +212,35 @@ async def test_child_prepare_runs_on_host_under_script_lock_and_process_scope(
         ScriptEntry,
         UserEntry,
         UserExpander,
-        execution_session_check=lambda *_: None,
-        execution_session_prepare=prepare,
+        prepare_auto_proxy=prepare,
     )
     monkeypatch.setattr(
         Plugin, "execution_adapter", lambda _: nullcontext((decl, "test"))
     )
+
+    async def local(plugin):
+        assert entry.is_locked
+        assert current_process_scope.get() is scopes[0]
+        assert prefetch_paths.get() is outer_scope
+        assert await plugin.used_slots(["selected"]) == {7}
+        stages.append("main")
+
+    if target == "main":
+        from dataclasses import replace
+
+        def slots(config, selected):
+            assert config is entry and selected == frozenset({"selected"})
+            return {7}
+
+        decl = replace(decl, shared_slots=slots)
+        monkeypatch.setattr(Plugin, "script_decl", lambda _: decl)
+
+        class LocalExpander(UserExpander):
+            def build_worker(self, *args, **kwargs):
+                raise AssertionError("spawn is intercepted")
+
+        manager.plugin_expander = LocalExpander
+        monkeypatch.setattr(run, "spawn", local)
     monkeypatch.setattr("app.task.script_expander.run_remote_script", remote)
     token = prefetch_paths.set(outer_scope)
     try:
@@ -233,11 +257,16 @@ async def test_child_prepare_runs_on_host_under_script_lock_and_process_scope(
         await run._prefetch.close()
         assert await cache.shutdown_all()
         assert await registry.shutdown(timeout=2)
-    assert stages == (["prepare", "remote"] if outcome == "success" else ["prepare"])
+    assert stages, script.current.log
+    dispatched = "main" if target == "main" else "remote"
+    assert stages == (["prepare", dispatched] if outcome == "success" else ["prepare"])
     assert scopes[0].closed and scopes[0].finished.is_set()
     assert run._plugin_process_scope is None
     assert current_process_scope.get() is None
     assert not entry.is_locked
-    lease.release.assert_called_once()
+    if target == "main":
+        lease.release.assert_not_called()
+    else:
+        lease.release.assert_called_once()
     if outcome == "error":
         assert script.status == "异常"

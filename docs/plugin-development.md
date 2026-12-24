@@ -86,20 +86,13 @@ PLUGIN = Plugin
 
 手动通过临时派发入口（`app/execution_session/temporary.py`）启动时，宿主逐项检查能力且不写回常规配置：
 
-- 任一项返回 `"plugin_unavailable"` 时，本次派发直接取消（`launch()` 返回 `None`），不会向主桌面派发任何项目。
+- 任一项插件不可用（`plugin_unavailable`）或设备绑定无效（`invalid_device`）时，本次派发直接取消（`launch()` 返回 `None`），不会向主桌面派发任何项目。
 - 目标为 `child_session` 时，用户可以跳过不支持的托管，或明确确认在主桌面执行它们。
 - 目标为 `local_user` 时，仅接受整队在指定通道运行，不支持跳过不支持项或确认回退主桌面。
 
-专项通过 `ScriptTypeDecl.execution_session_check` 声明能力，同时须在 `supported_modes` 中包含 `TaskMode.AUTO_PROXY`；未声明检查或不支持 `AUTO_PROXY` 时仅在主桌面运行。`context` 仅包含目标执行会话 `session: ExecutionSessionSpec`；检查通过返回 `None`，不支持时仅返回 `"unsupported_config"`。若检查抛错、返回非法值，或插件不可用／忙（`PluginBusyError` / `PluginPrecheckError`），宿主记为 `"plugin_unavailable"`。宿主在等待会话登录前检查一次，取得托管 X 锁后复查。检查在只读配置作用域内运行；涉及磁盘访问时返回一个无参数同步探测函数，由宿主移到工作线程执行，并在等待方取消时等待探测退出。
+宿主根据登记状态、`supported_modes` 中的 `TaskMode.AUTO_PROXY` 和游戏绑定判断准入。专项无需登记会话能力。托管未选择游戏或隐藏游戏绑定时跳过设备预约。已选择游戏时，非主桌面要求客户端游戏和有效设备。账号继承托管票据，账号自己的覆写在锁定并选中后检查。选项、预览、受理、登录前与托管锁内使用同一判断。预览不预占设备，最终以实际预约为准。
 
-```python
-def execution_session_check(script, context):
-    if script.game.game_id != "-" and not _is_client_game(script):
-        return "unsupported_config"
-    return None
-```
-
-依赖当前配置但不适合在目标会话运行时，返回 `"unsupported_config"`。若共享安装目录需要在主进程按完整配置计算槽位占用，可声明 `execution_session_used_slots(script, selected: frozenset[str]) -> set[int]`，宿主在校验账号租约后调用并仅下发占用编号。
+宿主不会读取专项私有控制器或推断外部服务的用户归属。通过准入只说明宿主能派发任务。专项应当在正常业务流程验证运行条件，找不到目标时报告失败。
 
 ### 子执行器边界与 `is_worker()` 契约
 
@@ -110,16 +103,16 @@ def execution_session_check(script, context):
 - **已由宿主代理**：`History.record`（仅本租约账号、忽略附件）、允许范围内的 `Notify` 调用、`Downloads`（经 `prefetch_paths` 与远端下载协调）、`GameMaintenance.get_active`、任务树状态镜像、账号租约与引用计划快照（`account_scope` / `account_group_scope` / `account_game_scope` / `used_slots`）、客户端游戏互斥票与本地控制器挂载、任务结果字段回写、`TASK_NOTICE` 及安装恢复事件上报。
 - **子执行器限制**：仅支持客户端游戏（`game.info.type == "client"`），不支持模拟器游戏；`Config` 为受限视图（仅内存挂载当前托管与租约账号／引用计划，`managed_configs_loaded()` 与 `script_config_loaded_intact()` 恒为 `False`）；`Plugin` 为只读视图（仅开放 `services.get` / `require` / `list_services` / `accepting`，拒绝生命周期和管理操作）；宿主会按 `requires` / `wants` 装配依赖的非游戏服务插件（跳过 `GameAdapterPlugin`），但不挂载工具页。
 
-`auto_mas_core.execution_session.is_worker()` **严格限定**用于两类场景：
+`auto_mas_core.execution_session.is_worker()` 供工具或服务跳过仅主桌面可用的资源。专项的常规执行流程无需判断当前桌面。
 
-1. 工具插件或可选服务提供者在访问 `instances()` 或仅主桌面可用的本机资源前判断是否跳过；
-2. 专项插件配合 `execution_session_prepare` 跳过已在主进程完成的本机安装更新或恢复。
+### 自动代理准备与共享槽
 
-不鼓励专项插件在执行路径中使用 `is_worker()` 对上游程序做会话差异预检或分叉常规业务语义。
+以下两项均可省略，所有执行位置共用同一声明。
 
-### 主进程准备钩子与预览工具
+- 异步 `prepare_auto_proxy(task: TaskScriptItem, script: ScriptEntry) -> None` 在宿主取得托管锁、完成预下载后执行一次，可从 `prefetch_paths` 读取本轮下载。准备与派发共用进程监管，失败或取消不会启动 L3。若把安装移入此处，应从 L3 移除重复安装，释放准备期安装占用，并在运行时重新取得占用、核对安装。
+- `shared_slots(script, selected: frozenset[str]) -> set[int]` 在宿主使用完整托管计算共享目录占用。L3 统一调用 `await self.used_slots(users)`，传入已锁定账号的配置 UID。跨进程时宿主校验账号租约，仅返回槽号。
 
-需要在主桌面完成安装等准备时，声明可选的异步 `execution_session_prepare(script: TaskScriptItem, config: ScriptEntry) -> None`。宿主仅在非主会话路径调用：先取得会话租约，再取得托管 X 锁、复核能力并完成预下载，随后在插件进程作用域内调用该钩子（期间可通过 `prefetch_paths` 读取本轮预下载副本），准备成功且未取消才启动子执行器；主会话沿用插件原准备流程。钩子与子执行器调用共用进程监管及停止确认，失败或取消不会启动子执行器。预下载仍只负责下载。插件须在钩子内持有原安装目录占用并在完成后释放，子执行器重新取得占用并核对当前安装；未确认停写时仍使用原延迟释放机制。回调只在主进程运行，不序列化或下发凭据。
+### 预览工具
 
 本机预览工具从 `auto_mas_core.execution_session` 导入 `connected_session_id`、`desktop_frames` 和 `SessionUnavailable`。这两个预览接口目前仅读取桌面分身（`child_session`）连接，不含本地多用户（`local_user`）。先读取当前连接，按需拉取帧，面板关闭时关闭异步生成器。预览不会主动发起登录。远程 Web 的交互留待后续设计。
 

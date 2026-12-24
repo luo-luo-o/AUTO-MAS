@@ -2,7 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -35,7 +35,7 @@ async def test_local_preview_ignores_off_day_and_deleted_scope_then_rechecks(
     items.add(QueueItem, payload={"Info": {"ScriptId": bad_sid, "UserIds": [uuid4()]}})
     again = items.add(QueueItem, payload={"Info": {"ScriptId": sid}})
     await items.commit()
-    check = AsyncMock(
+    check = Mock(
         side_effect=lambda script, _: (
             None if script.uid == sid else "unsupported_config"
         )
@@ -50,7 +50,7 @@ async def test_local_preview_ignores_off_day_and_deleted_scope_then_rechecks(
 
     plan = await first(body(preview=True))
     assert [r["itemId"] for r in plan["items"]] == [str(allowed), str(again)]
-    assert [call.args[0].uid for call in check.await_args_list] == [sid, sid]
+    assert [call.args[0].uid for call in check.call_args_list] == [sid, sid]
     expected = {qid: plan["planRevision"]}
     assert (await first(body(expectedRevisions=expected)))["taskId"]
     assert list(start.await_args.kwargs["temporary_sessions"]) == [allowed, again]
@@ -86,7 +86,7 @@ async def test_filtered_empty_preview_never_becomes_run_all(scheduler, monkeypat
     items.add(QueueItem, payload={"Info": {"ScriptId": sid}, "Schedule": {"Days": []}})
     items.add(QueueItem, payload={"Info": {"ScriptId": sid, "UserIds": [uuid4()]}})
     await items.commit()
-    check = AsyncMock()
+    check = Mock()
     monkeypatch.setattr("app.execution_session.temporary.query_task_reason", check)
     plan = (await temporary_start(TemporaryStart(targets=[qid], preview=True)))[
         "results"
@@ -102,7 +102,7 @@ async def test_filtered_empty_preview_never_becomes_run_all(scheduler, monkeypat
             )
         )["results"][0]
         assert row["taskId"] == "" and row["code"] == code
-    check.assert_not_awaited()
+    check.assert_not_called()
     start.assert_not_awaited()
 
 
@@ -177,7 +177,7 @@ async def test_main_only_mode_change_during_l1_does_not_register(
         "results"
     ][0]
 
-    async def switch_during_check(*args):
+    def switch_during_check(*args):
         # 模拟 L1 最后一项复核仍然不兼容，但等待期间用户切换了会话模式。
         monkeypatch.setattr(catalog, "local_mode", lambda: "local-rdp")
         return "unsupported_config"
@@ -211,14 +211,18 @@ async def test_preview_discards_candidates_lost_during_probe(
     probing, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def check(*args):
+    from app.execution_session.temporary import preview
+
+    async def checked_preview(*args):
+        rows = await preview(*args)
         nonlocal calls
         calls += 1
         if calls == (2 if later_target else 1):
             probing.set()
             await release.wait()
+        return rows
 
-    monkeypatch.setattr("app.execution_session.temporary.query_task_reason", check)
+    monkeypatch.setattr("app.api.desktop_session.preview", checked_preview)
     targets = [qid, sid] if later_target else [qid]
     task = asyncio.create_task(
         temporary_start(TemporaryStart(targets=targets, preview=True))
@@ -244,7 +248,7 @@ async def test_empty_after_preview_does_not_acquire_session(scheduler, monkeypat
     monkeypatch.setattr(catalog, "acquire_session_lease", acquire)
     monkeypatch.setattr(
         "app.execution_session.temporary.query_task_reason",
-        AsyncMock(return_value=None),
+        Mock(return_value=None),
     )
     qid = queues.add(QueueConfig)
     await queues.commit()
@@ -272,21 +276,24 @@ async def test_empty_after_preview_does_not_acquire_session(scheduler, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_unavailable_plugin_is_not_a_main_desktop_grant(scheduler, monkeypatch):
+@pytest.mark.parametrize("reason", ["plugin_unavailable", "invalid_device"])
+async def test_unavailable_target_is_not_a_main_desktop_grant(
+    scheduler, monkeypatch, reason
+):
     manager, _, _, sid = scheduler
     monkeypatch.setattr("app.core.TaskManager", manager)
     start = AsyncMock()
     monkeypatch.setattr(manager, "start", start)
     monkeypatch.setattr(
         "app.execution_session.temporary.query_task_reason",
-        AsyncMock(return_value="plugin_unavailable"),
+        Mock(return_value=reason),
     )
     plan = (await temporary_start(TemporaryStart(targets=[sid], preview=True)))[
         "results"
     ][0]
     assert (plan["code"], plan["reason"]) == (
         "unsupported_target",
-        "plugin_unavailable",
+        reason,
     )
     out = await temporary_start(
         TemporaryStart(
@@ -370,7 +377,7 @@ async def test_main_confirmation_expires_when_same_account_is_enabled(
         await users.commit()
         monkeypatch.setattr(
             "app.execution_session.temporary.query_task_reason",
-            AsyncMock(return_value="unsupported_config"),
+            Mock(return_value="unsupported_config"),
         )
     else:
         users = scripts[sid].UserData
