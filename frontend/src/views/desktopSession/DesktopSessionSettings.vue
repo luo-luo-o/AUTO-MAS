@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import { message } from 'ant-design-vue'
 import { useI18n } from 'vue-i18n'
 import type { GlobalConfig } from '@/api'
+import PreviewTraySetting from './PreviewTraySetting.vue'
 import SettingRow from '@/components/ui/SettingRow.vue'
 import { getConfig, saveConfig } from '@/utils/config'
 import type { SettingGroupChangeHandler } from '@/views/setting/settingTypes'
@@ -21,8 +22,6 @@ const text = (key: string) => t(`bootstrap.desktopSession.${key}`)
 
 const supported = ref<boolean>()
 const starting = ref<string | null>(null)
-const minimizeToTray = ref(false)
-const savingTrayPreference = ref(false)
 const resolution = ref<DesktopSessionRequest['resolution']>('1080p')
 
 const {
@@ -86,18 +85,6 @@ async function open(queueIds: string[], key: string) {
   }
 }
 
-async function changeMinimizeToTray(value: boolean) {
-  savingTrayPreference.value = true
-  try {
-    await saveConfig({ desktopSessionMinimizeToTray: value })
-    minimizeToTray.value = value
-  } catch {
-    message.error(text('trayPreferenceSaveFailed'))
-  } finally {
-    savingTrayPreference.value = false
-  }
-}
-
 const clearingCredentials = ref(false)
 async function clearCredentials() {
   clearingCredentials.value = true
@@ -123,7 +110,6 @@ onMounted(async () => {
   void loadTargets()
   try {
     const config = await getConfig()
-    minimizeToTray.value = config.desktopSessionMinimizeToTray === true
     if (
       config.desktopSessionResolution === 'primary' ||
       config.desktopSessionResolution === '1440p'
@@ -165,14 +151,7 @@ onMounted(async () => {
       />
     </SettingRow>
 
-    <SettingRow :label="text('minimizeToTray')">
-      <a-switch
-        :checked="minimizeToTray"
-        :aria-label="text('minimizeToTray')"
-        :loading="savingTrayPreference"
-        @change="changeMinimizeToTray"
-      />
-    </SettingRow>
+    <PreviewTraySetting />
 
     <SettingRow stacked>
       <div class="targets">

@@ -1197,3 +1197,14 @@ it.each([false, true])(
     }
   }
 )
+
+it.runIf(process.platform === 'win32' && process.arch === 'x64')(
+  '连接中先最小化，收到可见的挂载结果后再次停放',
+  () => {
+    const { window } = openPreview()
+    window.minimize()
+    mocks.changeWindow.mockClear()
+    emitState?.({ ...snapshot, state: 'connected', sessionId: 7, windowState: 'visible' })
+    expect(mocks.changeWindow).toHaveBeenCalledWith('minimized')
+  }
+)

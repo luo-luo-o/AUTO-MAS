@@ -8,6 +8,8 @@ const { handle, authorize, windows, showMessageBox, electronApp } = vi.hoisted((
   authorize: vi.fn(() => true),
   showMessageBox: vi.fn(async () => ({ response: 0 })),
   windows: [] as (EventEmitter & {
+    hide: ReturnType<typeof vi.fn>
+    setSkipTaskbar: ReturnType<typeof vi.fn>
     show: ReturnType<typeof vi.fn>
     focus: ReturnType<typeof vi.fn>
     isDestroyed: () => boolean
@@ -25,7 +27,9 @@ vi.mock('electron', () => ({
   BrowserWindow: class extends EventEmitter {
     private destroyed = false
     show = vi.fn()
-    hide = vi.fn()
+    hide = vi.fn(() => this.emit('hide'))
+    setSkipTaskbar = vi.fn()
+    minimize = vi.fn(() => this.emit('minimize'))
     focus = vi.fn()
     setTitle = vi.fn()
     setMenu = vi.fn()
@@ -900,4 +904,143 @@ it('settings can retry only the exact hidden preview after four failed detaches,
     silent.resolve(Response.json(snapshot))
     service.finalizePreviewForQuit()
   }
+})
+
+const previewTest = it.runIf(process.platform === 'win32' && process.arch === 'x64')
+
+async function backgroundFixture(toTray = false, trayAvailable = true) {
+  const calls: { action: string; requestId: string; resumeFrom?: string }[] = []
+  const prefs = { minimizeToTray: toTray }
+  const ack = Promise.withResolvers<string>()
+  const status = {
+    channels: [{ id: 'one', username: 'Test', phase: 'connected', controlMode: 'manual' }],
+  }
+  let expired = false
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body ?? '{}'))
+    const action = url.split('/').at(-1)!
+    calls.push({ action, ...body })
+    if (action === 'detach') {
+      const detachedRequestId = calls.length === 2 ? await ack.promise : body.requestId
+      return Response.json({ ...status, detachedRequestId })
+    }
+    if (expired && action === 'attach') return Response.json({ code: 'session_changed' })
+    return Response.json(status)
+  })
+  const bridge = registerLocalRdp(
+    () => ({}) as Electron.BrowserWindow,
+    undefined,
+    () => prefs,
+    undefined,
+    undefined,
+    { refresh: () => trayAvailable }
+  )
+  const invoke = handle.mock.calls[0][1]
+  await invoke({}, 'connect', { id: 'one' })
+  const window = windows[0]
+  window.emit('minimize')
+  await vi.waitFor(() => expect(calls[1]?.action).toBe('detach'))
+  return {
+    bridge,
+    window,
+    calls,
+    prefs,
+    invoke,
+    expire: () => {
+      expired = true
+    },
+    ack: (id = calls[0].requestId) => ack.resolve(id),
+  }
+}
+
+previewTest('最小化后快速还原等待脱离确认，使用新请求号重挂同一载体', async () => {
+  const { bridge, window, calls, ack } = await backgroundFixture()
+  try {
+    window.emit('restore')
+    window.emit('show')
+    await Promise.resolve()
+    expect(calls).toHaveLength(2)
+    expect(window.hide).not.toHaveBeenCalled()
+    ack()
+    await vi.waitFor(() => expect(window.show).toHaveBeenCalledTimes(2))
+    expect(calls[2]).toMatchObject({
+      action: 'attach',
+      hwnd: '99',
+      existingOnly: true,
+      resumeFrom: calls[0].requestId,
+    })
+    expect(calls[2].requestId).not.toEqual(calls[0].requestId)
+    expect(windows).toHaveLength(1)
+  } finally {
+    bridge.finalizePreviewForQuit()
+  }
+})
+
+previewTest('托盘隐藏和最小化只脱离一次，菜单恢复后移除入口', async () => {
+  const { bridge, window, calls, ack } = await backgroundFixture(true)
+  try {
+    expect(window.hide).toHaveBeenCalledOnce()
+    expect(bridge.hiddenToTray).toBe(true)
+    expect(bridge.trayItems[0].label).toContain('Test')
+    bridge.trayItems[0].click()
+    ack()
+    await vi.waitFor(() => expect(bridge.hiddenToTray).toBe(false))
+    expect(bridge.trayItems).toEqual([])
+    expect(window.setSkipTaskbar).toHaveBeenLastCalledWith(false)
+    expect(calls.map(c => c.action)).toEqual(['attach', 'detach', 'attach'])
+  } finally {
+    bridge.finalizePreviewForQuit()
+  }
+})
+
+previewTest('托盘不可用时保留任务栏，主界面恢复过期会话只释放旧窗口', async () => {
+  const { bridge, window, ack, calls, expire, invoke } = await backgroundFixture(true, false)
+  expect(window.hide).not.toHaveBeenCalled()
+  expect(bridge.hiddenToTray).toBe(false)
+  expire()
+  ack()
+  await invoke({}, 'show', { id: 'one' })
+  expect(calls[2].resumeFrom).toBe(calls[0].requestId)
+  expect(calls[3]).toMatchObject({ action: 'detach', requestId: calls[2].requestId })
+  expect(window.isDestroyed()).toBe(true)
+  expect(showMessageBox).not.toHaveBeenCalled()
+})
+
+previewTest('最小化和关闭并发时等待原请求确认，关闭后忽略迟到的还原', async () => {
+  const { window, ack, calls } = await backgroundFixture()
+  window.emit('close', { preventDefault: vi.fn() })
+  window.emit('restore')
+  expect(window.isDestroyed()).toBe(false)
+  ack()
+  await vi.waitFor(() => expect(window.isDestroyed()).toBe(true))
+  expect(calls.map(c => c.action)).toEqual(['attach', 'detach'])
+  expect(showMessageBox).not.toHaveBeenCalled()
+})
+
+previewTest('关闭托盘偏好只回到任务栏，恢复前不重挂', async () => {
+  const { bridge, window, calls, prefs, ack, invoke } = await backgroundFixture(true)
+  try {
+    prefs.minimizeToTray = false
+    bridge.refreshMinimizePreference()
+    ack()
+    expect(bridge.hiddenToTray).toBe(false)
+    expect(window.setSkipTaskbar).toHaveBeenLastCalledWith(false)
+    await vi.waitFor(async () =>
+      expect((await invoke({}, 'state')).channels[0].previewState).toBe('none')
+    )
+    expect(calls.filter(c => c.action === 'attach')).toHaveLength(1)
+    await invoke({}, 'show', { id: 'one' })
+    expect(calls.at(-1)?.resumeFrom).toBe(calls[0].requestId)
+  } finally {
+    bridge.finalizePreviewForQuit()
+  }
+})
+
+previewTest('最小化收到其他请求的 ACK 时只重试原请求，不能重挂', async () => {
+  const { window, calls, ack } = await backgroundFixture()
+  window.emit('restore')
+  ack('stale')
+  await vi.waitFor(() => expect(window.isDestroyed()).toBe(true))
+  expect(calls.map(c => c.action)).toEqual(['attach', 'detach', 'detach'])
+  expect(calls[2].requestId).toBe(calls[0].requestId)
 })

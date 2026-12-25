@@ -213,7 +213,11 @@ export function registerDesktopSession(
       }
       if (hasRenderer(preview)) preview.webContents.send('desktop-session:state', snapshot)
       // An in-flight attach can finish after a confirmation was opened.
-      if (sid !== null && snapshot.windowState === 'visible' && shouldParkPreview())
+      if (
+        sid !== null &&
+        snapshot.windowState === 'visible' &&
+        (shouldParkPreview() || (preview && !preview.isDestroyed() && preview.isMinimized()))
+      )
         updateWindowState()
     },
     tasks => {

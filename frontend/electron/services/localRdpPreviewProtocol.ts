@@ -14,6 +14,7 @@ export interface LocalRdpPreviewPreferences {
   themeMode?: unknown
   themeColor?: unknown
   resolution?: unknown
+  minimizeToTray?: boolean
 }
 
 export type PreviewPrompt = {

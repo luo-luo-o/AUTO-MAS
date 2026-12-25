@@ -752,3 +752,27 @@ it('a retiring HWND cannot attach B during the exact detach of A, even after a s
     service.finalizeForApplicationExit()
   }
 })
+
+it('停放失败保留已确认的窗口状态，同一状态可以重试且快速还原不会丢失', async () => {
+  const states: string[] = []
+  vi.stubGlobal('fetch', async (url: string, opts: RequestInit) => {
+    if (url.endsWith('/attach'))
+      return Response.json({ sessionId: 7, controlMode: 'manual', size: [960, 540] })
+    const { state, attachmentId } = JSON.parse(String(opts.body))
+    states.push(state)
+    return Response.json({ outcome: states.length === 1 ? 'stale' : 'applied', attachmentId })
+  })
+  const service = new DesktopSessionService(vi.fn(), vi.fn())
+  try {
+    await service.start({ queueIds: [], resolution: '1080p' }, 42n, [0, 0, 960, 540])
+    service.changeWindow('minimized')
+    await vi.waitFor(() => expect(service.snapshot.code).toBe('host_unavailable'))
+    expect(service.snapshot.windowState).toBe('visible')
+    service.changeWindow('minimized')
+    service.changeWindow('visible')
+    await vi.waitFor(() => expect(states).toEqual(['minimized', 'minimized', 'visible']))
+    expect(service.snapshot.windowState).toBe('visible')
+  } finally {
+    service.finalizeForApplicationExit()
+  }
+})
