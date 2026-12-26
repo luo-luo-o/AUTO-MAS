@@ -8,6 +8,7 @@ const { handle, authorize, windows, showMessageBox, electronApp } = vi.hoisted((
   authorize: vi.fn(() => true),
   showMessageBox: vi.fn(async () => ({ response: 0 })),
   windows: [] as (EventEmitter & {
+    showInactive: ReturnType<typeof vi.fn>
     hide: ReturnType<typeof vi.fn>
     setSkipTaskbar: ReturnType<typeof vi.fn>
     show: ReturnType<typeof vi.fn>
@@ -27,6 +28,7 @@ vi.mock('electron', () => ({
   BrowserWindow: class extends EventEmitter {
     private destroyed = false
     show = vi.fn()
+    showInactive = vi.fn()
     hide = vi.fn(() => this.emit('hide'))
     setSkipTaskbar = vi.fn()
     minimize = vi.fn(() => this.emit('minimize'))
@@ -1022,6 +1024,8 @@ previewTest('关闭托盘偏好只回到任务栏，恢复前不重挂', async (
   try {
     prefs.minimizeToTray = false
     bridge.refreshMinimizePreference()
+    expect(window.showInactive).toHaveBeenCalledOnce()
+    expect(window.show).toHaveBeenCalledOnce()
     ack()
     expect(bridge.hiddenToTray).toBe(false)
     expect(window.setSkipTaskbar).toHaveBeenLastCalledWith(false)
@@ -1043,4 +1047,43 @@ previewTest('最小化收到其他请求的 ACK 时只重试原请求，不能�
   await vi.waitFor(() => expect(window.isDestroyed()).toBe(true))
   expect(calls.map(c => c.action)).toEqual(['attach', 'detach', 'detach'])
   expect(calls[2].requestId).toBe(calls[0].requestId)
+})
+
+previewTest('最小化撤销当前关闭弹框，迟到的注销选择不能影响重挂窗口', async () => {
+  const owner = { isDestroyed: () => false } as Electron.BrowserWindow
+  const actions: string[] = []
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body ?? '{}'))
+    actions.push(url.split('/').at(-1)!)
+    return Response.json({
+      channels: [{ id: 'one', username: 'test', phase: 'connected', controlMode: 'manual' }],
+      detachedRequestId: body.requestId,
+    })
+  })
+  const bridge = registerLocalRdp(() => owner)
+  try {
+    const invoke = handle.mock.calls.find(r => r[0] === 'local-rdp:invoke')![1]
+    const toolbar = handle.mock.calls.find(r => r[0] === 'local-rdp:toolbar')![1]
+    await invoke({}, 'connect', { id: 'one' })
+    const win = windows[0] as unknown as Electron.BrowserWindow
+    const sender = win.webContents
+    const event = { sender, senderFrame: sender.mainFrame }
+    await toolbar(event, 'state')
+    win.emit('close', { preventDefault: vi.fn() } as unknown as Electron.Event)
+    await vi.waitFor(() =>
+      expect(sender.send).toHaveBeenCalledWith(
+        'local-rdp:prompt',
+        expect.objectContaining({ kind: 'close' })
+      )
+    )
+    const { id } = vi.mocked(sender.send).mock.calls.at(-1)![1]
+    windows[0].emit('minimize')
+    expect(sender.send).toHaveBeenLastCalledWith('local-rdp:prompt', { kind: 'dismiss', id })
+    await invoke({}, 'show', { id: 'one' })
+    await expect(toolbar(event, 'answer', { id, choice: 'logoff' })).rejects.toThrow()
+    expect(actions.filter(a => a === 'attach')).toHaveLength(2)
+    expect(actions).not.toContain('close')
+  } finally {
+    bridge.finalizePreviewForQuit()
+  }
 })

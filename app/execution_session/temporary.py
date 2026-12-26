@@ -15,6 +15,7 @@ from app.models.config.shared import AccountNameFields
 from app.models.schema import TaskSelectionNode
 from app.models.script_access import script_users
 from app.models.task import TaskMode
+from app.task.user_expander import _automatic_task_config
 from app.task.selection import current_schedule_day, effective_queue_entries
 from app.utils.contracts.power import PowerSignal
 
@@ -26,11 +27,17 @@ class TemporaryPlanChanged(ValueError):
 
 
 def _binding(entry: object) -> tuple[object, ...] | None:
+    from app.config import UiVisibility
     from app.core import Config
+    from app.models.config.game_binding import GameBindingOwner
 
     binding = getattr(entry, "game", None)
     if isinstance(binding, (GameBinding, AccountGameBinding)):
-        ids = str(binding.game_id), str(binding.device_id)
+        visible = (
+            not isinstance(entry, GameBindingOwner)
+            or entry._ui_visibility("game", "game_id") != UiVisibility.HIDE
+        )
+        ids = str(binding.game_id), str(binding.device_id), visible
         if binding.game_id in ("-", "@parent"):
             return ids
         # 只记录当前对象身份，不读占用状态，也不为未筛选的账号预约设备。
@@ -56,13 +63,16 @@ def candidate_scope(
 ) -> str:
     """一次确认的宿主范围，不读取专项业务字段、凭据或动态占用。"""
     selected = set(selected_ids) if selected_ids is not None else None
-    users = tuple(
-        (str(uid), id(user), _enabled(user), _binding(user))
-        for uid, user in script_users(entry).items()
-        if selected is None or uid in selected
-    )
-    # 热重载可保留 UID 却换掉节点；进程内身份仅进入摘要，不输出地址。
-    return _revision((id(item), id(entry), selected is None, _binding(entry), users))
+    with _automatic_task_config(entry, TaskMode.AUTO_PROXY, read_only=True):
+        users = tuple(
+            (str(uid), id(user), _enabled(user), _binding(user))
+            for uid, user in script_users(entry).items()
+            if selected is None or uid in selected
+        )
+        # 热重载可保留 UID 却换掉节点；进程内身份仅进入摘要，不输出地址。
+        return _revision(
+            (id(item), id(entry), selected is None, _binding(entry), users)
+        )
 
 
 def _revision(values: object) -> str:

@@ -560,7 +560,8 @@ export class DesktopSessionService {
         throw new Error('session_changed')
     })
     this.views = result.catch(() => {
-      if (revision === this.previewRevision) this.patch({ code: 'host_unavailable' })
+      if (revision === this.previewRevision && attachmentId === this.previewToken)
+        this.patch({ code: 'host_unavailable' })
     })
     return result
   }
@@ -655,6 +656,7 @@ export class DesktopSessionService {
   }
   async parkForPrompt(kind: 'dispatch' | 'confirmation') {
     const start = this.startAbort
+    const token = this.previewToken
     const sessionId = this.snapshot.sessionId
     // Starting may still attach a native child, even with no current session to park.
     // Dispatch is the start's own pre-attach choice; it must not wait on itself.
@@ -667,6 +669,7 @@ export class DesktopSessionService {
       if (
         this.applicationExiting ||
         start !== this.startAbort ||
+        token !== this.previewToken ||
         sessionId !== this.snapshot.sessionId
       )
         return false

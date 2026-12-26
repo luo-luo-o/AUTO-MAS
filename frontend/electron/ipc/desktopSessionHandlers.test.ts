@@ -46,6 +46,9 @@ class TestWindow extends EventEmitter {
   minimized = false
   visible = true
   skipTaskbar = false
+  showInactive = vi.fn(() => {
+    this.visible = true
+  })
   webContents = Object.assign(new EventEmitter(), {
     mainFrame: { url: pathToFileURL(resolve('test-app/dist/index.html')).href },
     isDestroyed: () => this.destroyed,
@@ -326,6 +329,12 @@ it.runIf(process.platform === 'win32' && process.arch === 'x64')(
     expect(window.skipTaskbar).toBe(true)
     expect(window.isVisible()).toBe(false)
     expect(bridge.canShowPreview).toBe(true)
+    preferences.minimizeToTray = false
+    bridge.refreshMinimizePreference()
+    expect(window.showInactive).toHaveBeenCalledOnce()
+    expect(window.isMinimized()).toBe(true)
+    preferences.minimizeToTray = true
+    bridge.refreshMinimizePreference()
     bridge.showPreview()
     expect(window.skipTaskbar).toBe(false)
     expect(window.isVisible()).toBe(true)

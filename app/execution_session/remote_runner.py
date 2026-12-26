@@ -19,7 +19,7 @@ from app.config.task_projection import _export_task_input, _has_projected_refere
 from app.models.notification import report_view
 
 from . import mirror
-from .errors import SessionUnavailable, SessionUnsupported
+from .errors import SessionCleanupUnconfirmed, SessionUnavailable, SessionUnsupported
 from .games import GameReservations
 from .manager import SessionLease
 from .projection import RuntimePaths, runtime_paths, worker_fields
@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     from app.models.config import GlobalConfig, ScriptEntry, UserEntry
     from app.models.schema import DownloadRequest
     from app.models.task import TaskScriptItem
+
+
+_WRITE_TIMEOUT = 10
+_WORKER_EXIT_TIMEOUT = 5
 
 
 def sanitize_proxy_address(raw: str | None) -> str | None:
@@ -200,7 +204,9 @@ def collect_worker_import_roots(local_plugins: Iterable[Frame] = ()) -> list[str
     return roots
 
 
-def collect_service_plugins(entry: "ScriptEntry") -> tuple[str | None, list[Frame]]:
+def collect_service_plugins(
+    entry: "ScriptEntry",
+) -> tuple[str | None, list[Frame], Frame | None]:
     """收集当前托管适配器在子执行器内所需的已启用依赖服务/引擎插件（含脱敏只读配置）。"""
     from app.core import Plugin
     from app.plugin.base.extension import ExtensionPlugin
@@ -222,7 +228,7 @@ def collect_service_plugins(entry: "ScriptEntry") -> tuple[str | None, list[Fram
             root_record = record
             break
     if root_record is None:
-        return None, []
+        return None, [], None
 
     provider_by_service: dict[str, object] = {}
     for record in enabled:
@@ -302,7 +308,16 @@ def collect_service_plugins(entry: "ScriptEntry") -> tuple[str | None, list[Fram
                 else None,
             }
         )
-    return root_record.info.plugin_name, serialized
+    # 根服务也从插件配置构造，不能用托管配置或默认值替代。只下发服务所需的脱敏快照。
+    cls = root_record._plugin_cls
+    root_config = None
+    if root_record._config is not None and (
+        getattr(cls, "requires", ())
+        or getattr(cls, "wants", ())
+        or getattr(cls, "provides_services", None)
+    ):
+        root_config = sanitize_config_entry(root_record._config)
+    return root_record.info.plugin_name, serialized, root_config
 
 
 def project_worker_script(entry: "ScriptEntry") -> Frame:
@@ -747,8 +762,13 @@ class RemoteL3Runner:
         assert reader is not None and writer is not None
 
         async def send(message: Frame) -> None:
-            writer.write(encode(message))
-            await writer.drain()
+            # 包括 hello 和大体积首包；此时尚未进入读侧心跳循环。
+            try:
+                async with asyncio.timeout(_WRITE_TIMEOUT):
+                    writer.write(encode(message))
+                    await writer.drain()
+            except TimeoutError as error:
+                raise SessionUnavailable("执行器管道写入超时") from error
 
         async def controls() -> None:
             await self.stop.wait()
@@ -855,7 +875,9 @@ class RemoteL3Runner:
     ) -> None:
         from app.core import Config
 
-        plugin_name, service_plugins = collect_service_plugins(self.entry)
+        plugin_name, service_plugins, plugin_config = collect_service_plugins(
+            self.entry
+        )
         used_plugins = [
             name
             for name in (plugin_name, *(item["name"] for item in service_plugins))
@@ -882,6 +904,7 @@ class RemoteL3Runner:
             "module": module,
             "plugin_name": plugin_name,
             "service_plugins": service_plugins,
+            "plugin_config": plugin_config,
             "version": getattr(Config, "VERSION", ""),
             "proxy": proxy,
             "setting": setting_snapshot,
@@ -906,13 +929,12 @@ class RemoteL3Runner:
         }
         self._script_paths = runtime_paths(self.entry, request["config"])
         process = await lease.spawn_worker(spec)
-        if process.session != lease.session:
-            process.stdin.close()
-            await process.terminate()
-            await process.wait()
-            raise SessionUnavailable("执行器登录代次不符")
-        task = asyncio.create_task(self.drive(process, request))
+        from app.core.background_tasks import wait_until_settled
+
         try:
+            if process.session != lease.session:
+                raise SessionUnavailable("执行器登录代次不符")
+            task = asyncio.create_task(self.drive(process, request))
             try:
                 await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -921,24 +943,26 @@ class RemoteL3Runner:
                     await task
                 raise
         finally:
-            if process.stdin:
-                process.stdin.close()
-            try:
-                async with asyncio.timeout(5):
-                    await process.wait()
-            except TimeoutError:
-                await process.terminate()
-                await process.wait()
-            except asyncio.CancelledError:
-                cleanup = asyncio.create_task(self._force_stop_worker(process))
-                while not cleanup.done():
-                    try:
-                        await asyncio.shield(cleanup)
-                    except asyncio.CancelledError:
-                        pass
-                raise
+            await wait_until_settled(
+                asyncio.create_task(self._close_worker(lease, process))
+            )
 
     @staticmethod
-    async def _force_stop_worker(process: WorkerHandle) -> None:
-        await process.terminate()
-        await process.wait()
+    async def _close_worker(lease: SessionLease, process: WorkerHandle) -> None:
+        try:
+            try:
+                if process.stdin:
+                    process.stdin.close()
+                if process.session == lease.session:
+                    async with asyncio.timeout(_WORKER_EXIT_TIMEOUT):
+                        await process.wait()
+                    return
+            except Exception:
+                # 管道断开或等待超时不能证明执行器已退出，仍需终止本任务的 Job。
+                pass
+            async with asyncio.timeout(_WORKER_EXIT_TIMEOUT):
+                await process.terminate()
+                await process.wait()
+        except Exception as error:
+            lease.worker_cleanup_failed(process)
+            raise SessionCleanupUnconfirmed("worker_cleanup_unverified") from error

@@ -1983,6 +1983,7 @@ class DemoExpander(UserExpander):
 
 
 class DemoScriptPlugin(ScriptAdapterPlugin):
+    config_class = UpstreamCfg
     script_type_key = "DemoServiceScript"
     requires = ("demo.upstream.v1.ping",)
     wants = ("demo.tool.capture","demo.missing")
@@ -1999,6 +2000,8 @@ class DemoScriptPlugin(ScriptAdapterPlugin):
         return 1
 
     async def on_enable(self):
+        assert self.config.info.endpoint == "https://root.example"
+        assert self.config.info.api_token == ""
         SLOT["resolver"] = self.services
 
     async def on_teardown(self):
@@ -2047,6 +2050,12 @@ class DemoScriptPlugin(ScriptAdapterPlugin):
         )
         await script_rec.activate()
         script_rec._plugin_cls = demo.DemoScriptPlugin
+        script_rec._config = demo.UpstreamCfg.build(
+            payload={
+                "info": {"endpoint": "https://root.example", "api_token": "root-secret"}
+            }
+        )
+        await script_rec._config.activate()
 
         tool_rec = PluginRecord.build(
             uid=uuid4(),
@@ -2087,7 +2096,8 @@ class DemoScriptPlugin(ScriptAdapterPlugin):
 
         entry = demo.DemoScript.build(uid=uuid4())
         await entry.activate()
-        plugin_name, specs = collect_service_plugins(entry)
+        plugin_name, specs, root_config = collect_service_plugins(entry)
+        assert "api_token" not in root_config["info"]
         assert plugin_name == "demo_script"
         assert [(item["name"], item["phase"]) for item in specs] == [
             ("demo_upstream", "before"),
@@ -2136,6 +2146,7 @@ request = {{
     "module": "demo_service_plugins:DemoScriptPlugin",
     "plugin_name": "demo_script",
     "service_plugins": {specs!r},
+    "plugin_config": {root_config!r},
     "version": "v5.10.0-test",
     "proxy": None,
     "setting": {{}},

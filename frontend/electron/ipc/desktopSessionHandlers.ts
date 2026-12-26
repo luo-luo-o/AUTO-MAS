@@ -212,7 +212,7 @@ export function registerDesktopSession(
         tray.refresh()
       }
       if (hasRenderer(preview)) preview.webContents.send('desktop-session:state', snapshot)
-      // An in-flight attach can finish after a confirmation was opened.
+      // An in-flight attach can finish after a confirmation or minimization.
       if (
         sid !== null &&
         snapshot.windowState === 'visible' &&
@@ -1142,7 +1142,7 @@ export function registerDesktopSession(
       if (!preview || preview.isDestroyed()) return
       if (trayHidden && !silentHidden && getConnectionPreferences().minimizeToTray !== true) {
         preview.setSkipTaskbar(false)
-        preview.show()
+        preview.showInactive()
         preview.minimize()
         trayHidden = false
         tray.refresh()

@@ -211,7 +211,7 @@ async def execute(
                 await _enable_worker_plugin(
                     name=request.get("plugin_name") or plugin.__name__,
                     plugin_cls=plugin,
-                    config_payload=None,
+                    config_payload=request.get("plugin_config"),
                     service_registry=service_registry,
                     worker_plugin=worker_plugin,
                     max_operations=max_ops,

@@ -96,10 +96,14 @@ async def test_spawn_preserves_wait_for_pipe_error_when_delete_task_fails(
 
 @pytest.mark.skipif(os.name != "nt", reason="需要 Windows 子执行器模块")
 @pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
 async def test_spawn_reports_scheduler_cleanup_stage_when_delete_task_fails_after_verify(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, local
 ):
+    from unittest.mock import AsyncMock
+    from app.execution_session import windows_session
     from app.execution_session.child_session import worker as worker_mod
+    from app.execution_session.errors import SessionCleanupUnconfirmed
 
     events: list[tuple[str, dict]] = []
 
@@ -154,15 +158,33 @@ async def test_spawn_reports_scheduler_cleanup_stage_when_delete_task_fails_afte
         data_path=tmp_path,
         cwd=tmp_path,
     )
-    with pytest.raises(FakeComError):
-        await worker_mod.spawn(_READY, spec)
+    if local:
+        # Local workers already own a Job before the registration is removed.
+        monkeypatch.setattr(windows_session, "verify_local_login", Mock())
+        monkeypatch.setattr(
+            worker_mod, "create_executor_pipe", lambda sid: ("pipe", pipe)
+        )
+        monkeypatch.setattr(worker_mod, "client_pid", lambda *args: 1234)
+        worker = SimpleNamespace(
+            terminate=AsyncMock(), wait=AsyncMock(side_effect=TimeoutError)
+        )
+        monkeypatch.setattr(worker_mod, "Worker", Mock(return_value=worker))
+        with pytest.raises(SessionCleanupUnconfirmed):
+            await worker_mod.spawn(_READY, spec, local_worker_sid="test-owner")
+        worker.terminate.assert_awaited_once()
+        worker.wait.assert_awaited_once()
+    else:
+        with pytest.raises(FakeComError):
+            await worker_mod.spawn(_READY, spec)
 
     assert pipe.closed
     by_event = {name: fields for name, fields in events}
     assert by_event["scheduler_cleanup_failed"]["stage"] == "scheduler_cleanup"
     assert by_event["scheduler_cleanup_failed"]["launchStage"] is None
     assert by_event["worker_launch_failed"]["stage"] == "scheduler_cleanup"
-    assert by_event["worker_launch_failed"]["error"] == "FakeComError"
+    assert by_event["worker_launch_failed"]["error"] == (
+        "SessionCleanupUnconfirmed" if local else "FakeComError"
+    )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="需要 Windows 子执行器模块")

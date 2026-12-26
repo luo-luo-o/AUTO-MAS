@@ -118,14 +118,29 @@ struct Host {
             && !IsIconic(GetAncestor(owner, GA_ROOT));
     }
 
-    void fit() {
-        if (!client_width || !client_height || !displayed || !width || !height || !visual) return;
+    struct Viewport {
+        float left, top, width, height, scale;
+    };
+
+    Viewport viewport(bool gpu) const {
         const float scale = std::min(static_cast<float>(client_width) / width,
                                      static_cast<float>(client_height) / height);
+        if (gpu) {
+            const float w = width * scale, h = height * scale;
+            return {(client_width - w) / 2, (client_height - h) / 2, w, h, scale};
+        }
+        // GDI rounds the destination rectangle to whole pixels.
+        const double ratio = std::min(double(client_width) / width, double(client_height) / height);
+        const int w = static_cast<int>(width * ratio), h = static_cast<int>(height * ratio);
+        return {float((client_width - w) / 2), float((client_height - h) / 2),
+                float(w), float(h), scale};
+    }
+
+    void fit() {
+        if (!client_width || !client_height || !displayed || !width || !height || !visual) return;
+        const auto area = viewport(true);
         const D2D_MATRIX_3X2_F transform = {
-            scale, 0, 0, scale,
-            (client_width - width * scale) / 2,
-            (client_height - height * scale) / 2,
+            area.scale, 0, 0, area.scale, area.left, area.top,
         };
         visual->SetTransform(transform);
         composition->Commit();
@@ -341,14 +356,9 @@ struct Host {
         if (!connected || !width || !height || !client_width || !client_height) return;
         POINT point{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
         if (message == WM_MOUSEWHEEL) ScreenToClient(window, &point);
-        const float scale = std::min(static_cast<float>(client_width) / width,
-                                     static_cast<float>(client_height) / height);
-        const auto x = static_cast<uint16_t>(std::clamp(
-            (point.x - (client_width - width * scale) / 2) / scale, 0.0f, float(width - 1)));
-        const auto y = static_cast<uint16_t>(std::clamp(
-            (point.y - (client_height - height * scale) / 2) / scale, 0.0f, float(height - 1)));
-        pointer_x = x;
-        pointer_y = y;
+        const auto area = viewport(displayed != nullptr);
+        const float px = point.x + 0.5f - area.left, py = point.y + 0.5f - area.top;
+        const bool inside = px >= 0 && px < area.width && py >= 0 && py < area.height;
         uint32_t flags = 0x0800; // Pointer move.
         switch (message) {
             case WM_LBUTTONDOWN: case WM_LBUTTONUP: flags = 0x1000; break;
@@ -356,16 +366,25 @@ struct Host {
             case WM_MBUTTONDOWN: case WM_MBUTTONUP: flags = 0x4000; break;
             case WM_MOUSEWHEEL: flags = 0x0200 | (GET_WHEEL_DELTA_WPARAM(keys) & 0x1ff); break;
         }
+        const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
+        // Ignore letterbox input, including a release whose press was outside.
+        // A drag ending outside still owes the target a release at its last valid point.
+        if (up && !(held_buttons & flags)) return;
+        if (!inside && !up) return;
+        if (inside) {
+            pointer_x = static_cast<uint16_t>(std::min(px * width / area.width, float(width - 1)));
+            pointer_y = static_cast<uint16_t>(std::min(py * height / area.height, float(height - 1)));
+        }
         if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_MBUTTONDOWN) {
             SetFocus(window);
             SetCapture(window);
             held_buttons |= flags;
             flags |= 0x8000;
-        } else if (message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP) {
+        } else if (up) {
             held_buttons &= ~flags;
             if (!held_buttons) ReleaseCapture();
         }
-        ycn_rdp_send_mouse(session, flags, x, y);
+        ycn_rdp_send_mouse(session, flags, pointer_x, pointer_y);
     }
 
     void paint() const {
@@ -379,11 +398,10 @@ struct Host {
             bitmap.bmiHeader.biHeight = -static_cast<LONG>(height);
             bitmap.bmiHeader.biPlanes = 1;
             bitmap.bmiHeader.biBitCount = 32;
-            const double scale = std::min(double(client_width) / width, double(client_height) / height);
-            const int draw_width = static_cast<int>(width * scale);
-            const int draw_height = static_cast<int>(height * scale);
-            StretchDIBits(dc, (client_width - draw_width) / 2, (client_height - draw_height) / 2,
-                          draw_width, draw_height, 0, 0, width, height, pixels.data(),
+            const auto area = viewport(false);
+            StretchDIBits(dc, static_cast<int>(area.left), static_cast<int>(area.top),
+                          static_cast<int>(area.width), static_cast<int>(area.height),
+                          0, 0, width, height, pixels.data(),
                           &bitmap, DIB_RGB_COLORS, SRCCOPY);
         }
         EndPaint(window, &paint);

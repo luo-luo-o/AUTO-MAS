@@ -710,7 +710,9 @@ async def test_startup_projection_only_exposes_account_after_lease(
     )
     monkeypatch.setattr(Config, "setting", setting)
     monkeypatch.setattr(host, "sanitize_global_setting", lambda _: {})
-    monkeypatch.setattr(host, "collect_service_plugins", lambda _: ("projection", []))
+    monkeypatch.setattr(
+        host, "collect_service_plugins", lambda _: ("projection", [], None)
+    )
     child = SimpleNamespace(session=object(), stdin=Mock(), wait=AsyncMock())
     lease = SimpleNamespace(
         session=child.session, spawn_worker=AsyncMock(return_value=child)
@@ -821,7 +823,9 @@ async def test_worker_commits_only_projected_changes_on_the_original_lease(
     )
     monkeypatch.setattr(core.Config, "setting", setting)
     monkeypatch.setattr(host, "sanitize_global_setting", lambda _: {})
-    monkeypatch.setattr(host, "collect_service_plugins", lambda _: ("progress", []))
+    monkeypatch.setattr(
+        host, "collect_service_plugins", lambda _: ("progress", [], None)
+    )
     child = SimpleNamespace(session=object(), stdin=Mock(), wait=AsyncMock())
     lease = SimpleNamespace(
         session=child.session, spawn_worker=AsyncMock(return_value=child)
@@ -1531,3 +1535,85 @@ async def test_history_record_is_bound_to_leased_runtime_user(
             await session.record(record)
     finally:
         history_user_uid.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_public_group_uses_host_leases_and_releases_after_cancellation():
+    import asyncio
+
+    class Expander(UserExpander):
+        def build_worker(self, user, config, *, device=None):
+            raise AssertionError
+
+    task, entry, script, runner = await make_runner()
+    other = entry.users.add(LeaseUser)
+    await entry.users.commit()
+    worker = LeaseScript.build(uid=entry.uid)
+    await worker.activate()
+    accounts = Accounts(Loopback(runner), LeaseUser, script_entry=worker)
+    expander = Expander(script, worker)
+    expander.account_scope = accounts.open
+    expander.account_group_scope = accounts.group
+    users = tuple(script.users.values())
+    for cancel in (True, False):
+        try:
+            async with expander.lock_user_group(users) as locked:
+                assert [user for user, _ in locked] == list(users)
+                assert not entry.users[other].is_locked
+                for user, snapshot in locked:
+                    assert entry.users[user.info.user_id].is_locked
+                    assert expander.resolve_user(user) is snapshot
+                    assert snapshot.is_locked
+                if cancel:
+                    raise asyncio.CancelledError
+        except asyncio.CancelledError:
+            assert cancel
+        assert not any(user.is_locked for user in entry.users.values())
+        assert not worker.users and not expander.group_entries
+
+
+@pytest.mark.asyncio
+async def test_visibility_invalidates_only_selected_account_scope():
+    from app.execution_session.temporary import candidate_scope
+
+    task, entry, script, runner = await make_runner()
+    x, y = entry.users.values()
+    before = candidate_scope(None, entry, [x.uid])
+    y.options.show_game = False
+    await y.commit()
+    assert candidate_scope(None, entry, [x.uid]) == before
+    x.options.show_game = False
+    await x.commit()
+    assert x._ui_visibility("game", "game_id") == UiVisibility.HIDE
+    assert candidate_scope(None, entry, [x.uid]) != before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stall", ["hello", "run"])
+async def test_worker_initial_write_has_a_deadline(monkeypatch, stall):
+    import asyncio
+    from io import BytesIO
+    from app.execution_session import remote_runner
+    from app.execution_session.protocol import encode, read_frame
+
+    _, _, _, runner = await make_runner()
+    reader = asyncio.StreamReader()
+    sent = []
+
+    def write(payload):
+        message = read_frame(BytesIO(payload))
+        sent.append(message["type"])
+        if message["type"] == "hello":
+            reader.feed_data(encode({**message, "type": "ready", "pid": 42}))
+
+    async def drain():
+        if sent[-1] == stall:
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(remote_runner, "_WRITE_TIMEOUT", 0.02)
+    process = SimpleNamespace(
+        pid=42, stdout=reader, stdin=SimpleNamespace(write=write, drain=drain)
+    )
+    with pytest.raises(SessionUnavailable, match="写入超时"):
+        await asyncio.wait_for(runner.drive(process, {"type": "run"}), 2)
+    assert sent[-1] == stall

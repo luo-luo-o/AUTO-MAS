@@ -399,8 +399,15 @@ async def spawn(
                 raise
             except BaseException:
                 if handed_off and worker is not None:
-                    await worker.terminate()
-                    await worker.wait()
+                    # 注册删除失败时 Job 已交给本进程，但调用方尚未取得执行器。
+                    try:
+                        async with asyncio.timeout(5):
+                            await worker.terminate()
+                            await worker.wait()
+                    except (Exception, asyncio.CancelledError) as cleanup_error:
+                        raise SessionCleanupUnconfirmed(
+                            "local_worker_start_cleanup_unverified"
+                        ) from cleanup_error
                 raise
             finally:
                 running.clear()

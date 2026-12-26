@@ -384,10 +384,31 @@ class UserExpander[ScriptConfigT: ScriptConfigType | ScriptEntry](TaskBase):
         self, users: tuple[TaskUserItem, ...]
     ) -> AsyncIterator[tuple[tuple[TaskUserItem, UserConfigType | UserEntry], ...]]:
         """依同一轮实际运行锁住一个批次。遇到占用先释放已取得的票据，再等待。"""
-        remaining = dict.fromkeys(user.info.user_id for user in users)
+        remaining = {user.info.user_id for user in users}
         if len(remaining) != len(users) or "default" in remaining:
             raise ValueError("成组执行需要不同的真实用户配置")
         self.report_account_admission(False)
+        if self.account_group_scope is None:
+            async with self._lock_group_entries(users) as locked:
+                yield locked
+            return
+
+        # 宿主已在同一批次锁定并授权这些账号。先释放本地快照锁，再归还远端租约。
+        async with self.account_group_scope(users) as snapshots:
+            self.group_entries = snapshots
+            try:
+                # 远端已结算被拒绝的账号，不能在本地覆盖其失败原因。
+                mounted = tuple(u for u in users if u.info.user_id in snapshots)
+                async with self._lock_group_entries(mounted) as locked:
+                    yield locked
+            finally:
+                self.group_entries = {}
+
+    @asynccontextmanager
+    async def _lock_group_entries(
+        self, users: tuple[TaskUserItem, ...]
+    ) -> AsyncIterator[tuple[tuple[TaskUserItem, UserConfigType | UserEntry], ...]]:
+        remaining = dict.fromkeys(user.info.user_id for user in users)
         last_wait_message = None
         while True:
             if self.task_info.info.status == "cancelled":

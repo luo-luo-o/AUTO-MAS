@@ -363,8 +363,11 @@ export function registerLocalRdp(
     p.shown = false
     p.surface.suspend()
     if (p.prompt) {
-      p.prompt.resolve('cancel')
+      const pending = p.prompt
       p.prompt = undefined
+      pending.resolve('cancel')
+      if (!p.window.webContents.isDestroyed())
+        p.window.webContents.send('local-rdp:prompt', { kind: 'dismiss', id: pending.id })
     }
     void serialize(p, async () => {
       if (p.released || p.retiring || !p.connected) return
@@ -1150,7 +1153,7 @@ export function registerLocalRdp(
         if (preferences().minimizeToTray) minimizeToTray(p)
         else if (p.trayHidden) {
           p.window.setSkipTaskbar(false)
-          p.window.show()
+          p.window.showInactive()
           p.window.minimize()
           p.trayHidden = false
           tray.refresh()
