@@ -7,7 +7,6 @@ from typing import Any
 from uuid import uuid4
 
 import psutil
-import pythoncom
 import pywintypes
 import win32api
 import win32con
@@ -19,14 +18,17 @@ import win32process
 from app.execution_session.child_session.credentials import current_identity
 from app.execution_session.child_session.diagnostics import DesktopLog, error_fields
 from app.execution_session.child_session.launcher import (
+    RunningInstance,
     client_pid,
     create_executor_pipe,
     run_executor,
+    schedule_executor,
 )
 from app.execution_session.child_session.native import process_session
 
 from ..errors import SessionCleanupUnconfirmed, SessionUnavailable
 from ..types import ReadySession, WorkerLaunchSpec
+from .scheduler_cleanup import finish_cleanup, finish_cleanup_async, remove_registration
 from .session_identity import identity
 from .stream import PipeStream
 from .worker_diagnostics import QueuedWorkerLog
@@ -66,13 +68,9 @@ def _is_task_gone(error: BaseException) -> bool:
     return False
 
 
-def _running_state(task: Any) -> tuple[int | None, bool]:
+def _running_state(task: RunningInstance) -> tuple[int | None, bool]:
     try:
-        refresh = getattr(task, "Refresh", None)
-        if callable(refresh):
-            refresh()
-        state = getattr(task, "State", None)
-        return (int(state), False) if state is not None else (None, False)
+        return task.inspect(), False
     except _COM_ERRORS as error:
         return (None, _is_task_gone(error))
 
@@ -270,25 +268,20 @@ async def spawn(
                 else create_executor_pipe(local_worker_sid)
             )
             stage = "task_scheduler"
-            pythoncom.CoInitialize()
-            running: list[Any] = []
-            handed_off = False
             worker: Worker | None = None
             try:
-                folder, registration = run_executor(
-                    session.session_id,
-                    source=spec.source_root,
-                    root=spec.work_path,
-                    account=local_worker_sid or current_identity()[0],
-                    pipe_name=name,
-                    worker_module="app.execution_session.worker_entry",
-                    log=launcher_log,
-                    correlation=correlation,
-                    **(
-                        {"local_session": session, "record_running": running.append}
-                        if local_worker_sid is not None
-                        else {}
-                    ),
+                registration = await schedule_executor(
+                    lambda: run_executor(
+                        session.session_id,
+                        source=spec.source_root,
+                        root=spec.work_path,
+                        account=local_worker_sid or current_identity()[0],
+                        pipe_name=name,
+                        worker_module="app.execution_session.worker_entry",
+                        log=launcher_log,
+                        correlation=correlation,
+                        local_session=session if local_worker_sid is not None else None,
+                    )
                 )
                 launch_error: BaseException | None = None
                 try:
@@ -297,8 +290,10 @@ async def spawn(
                         while True:
                             if _try_connect_pipe(pipe):
                                 break
-                            if running:
-                                state, gone = _running_state(running[0])
+                            if local_worker_sid is not None:
+                                state, gone = await finish_cleanup_async(
+                                    asyncio.to_thread(_running_state, registration)
+                                )
                                 if gone or (state is not None and state not in (2, 4)):
                                     # 再次检查管道，避免执行器刚连上就退出的瞬间竞态。
                                     if _try_connect_pipe(pipe):
@@ -320,10 +315,8 @@ async def spawn(
                             _terminate_pid(pid)
                         raise
                     log("worker_pipe_verified", workerPid=pid)
-                    if local_worker_sid is not None:
-                        stage = "attach_job"
-                        worker = Worker(session, pid, pipe, log=log)
-                        handed_off = True
+                    stage = "attach_job"
+                    worker = Worker(session, pid, pipe, log=log)
                 except BaseException as error:
                     launch_error = error
                     raise
@@ -331,56 +324,25 @@ async def spawn(
                     cleanup_stage = stage
                     stage = "scheduler_cleanup"
                     try:
-                        try:
-                            if running and not handed_off:
-                                state, gone = _running_state(running[0])
-                                if not gone and (state is None or state in (2, 4)):
-                                    try:
-                                        running[0].Stop()
-                                        async with asyncio.timeout(5):
-                                            while True:
-                                                cur_state, cur_gone = _running_state(
-                                                    running[0]
-                                                )
-                                                if cur_gone or (
-                                                    cur_state is not None
-                                                    and cur_state not in (2, 4)
-                                                ):
-                                                    break
-                                                await asyncio.sleep(0.05)
-                                    except (*_COM_ERRORS, TimeoutError) as error:
-                                        if not _is_task_gone(error):
-                                            log(
-                                                "scheduler_cleanup_failed",
-                                                stage="scheduler_cleanup",
-                                                cleanupStep="stop_task",
-                                                launchStage=cleanup_stage
-                                                if launch_error is not None
-                                                else None,
-                                                **error_fields(error),
-                                            )
-                                            if local_worker_sid is not None:
-                                                raise SessionCleanupUnconfirmed(
-                                                    "local_worker_start_cleanup_unverified"
-                                                ) from (launch_error or error)
-                        finally:
-                            try:
-                                folder.DeleteTask(registration, 0)
-                            except Exception as cleanup_error:
-                                if not _is_task_gone(cleanup_error):
-                                    log(
-                                        "scheduler_cleanup_failed",
-                                        stage="scheduler_cleanup",
-                                        launchStage=cleanup_stage
-                                        if launch_error is not None
-                                        else None,
-                                        **error_fields(cleanup_error),
-                                    )
-                                    if launch_error is None:
-                                        raise
-                    finally:
-                        # 计划任务的 COM 引用必须在当前线程退出 COM 前释放。
-                        del folder
+                        if worker is not None:
+                            await finish_cleanup(
+                                lambda: remove_registration(registration.name)
+                            )
+                        else:
+                            await finish_cleanup(registration.rollback)
+                        log("scheduled_task_removed")
+                    except Exception as cleanup_error:
+                        log(
+                            "scheduler_cleanup_failed",
+                            stage=stage,
+                            launchStage=cleanup_stage
+                            if launch_error is not None
+                            else None,
+                            **error_fields(cleanup_error),
+                        )
+                        raise SessionCleanupUnconfirmed(
+                            "local_worker_start_cleanup_unverified"
+                        ) from (launch_error or cleanup_error)
                     if launch_error is not None:
                         stage = cleanup_stage
             except _WorkerTaskExitedBeforePipe as error:
@@ -397,24 +359,25 @@ async def spawn(
                     await asyncio.sleep(_COLD_RETRY_DELAY_SECONDS)
                     continue
                 raise
-            except BaseException:
-                if handed_off and worker is not None:
+            except BaseException as failure:
+                if worker is not None:
                     # 注册删除失败时 Job 已交给本进程，但调用方尚未取得执行器。
-                    try:
+                    failed_worker = worker
+
+                    async def release_failed_worker() -> None:
                         async with asyncio.timeout(5):
-                            await worker.terminate()
-                            await worker.wait()
-                    except (Exception, asyncio.CancelledError) as cleanup_error:
+                            await failed_worker.terminate()
+                            await failed_worker.wait()
+
+                    try:
+                        await finish_cleanup_async(
+                            release_failed_worker(), failure=failure
+                        )
+                    except Exception as cleanup_error:
                         raise SessionCleanupUnconfirmed(
                             "local_worker_start_cleanup_unverified"
                         ) from cleanup_error
                 raise
-            finally:
-                running.clear()
-                pythoncom.CoUninitialize()
-            if not handed_off:
-                stage = "attach_job"
-                worker = Worker(session, pid, pipe, log=log)
             assert worker is not None
             log("worker_job_attached", workerPid=pid)
             return worker
